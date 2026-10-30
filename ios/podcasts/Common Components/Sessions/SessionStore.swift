@@ -100,6 +100,12 @@ struct Session: Codable, Equatable, Identifiable {
     /// The hand-made order, saved when the lineup leaves Manual, and restored when it returns (via
     /// the menu). Empty while Manual.
     var manualLineupOrder: [String] = []
+    /// Fork: when a user-editable field (anything but `lastUsed`) last changed on the device that
+    /// made the change. Stamped centrally by `SessionStore.mutate`, never by remote applies, and
+    /// carried in the synced payload, so a playback-start `lastUsed` stamp can't make a stale copy
+    /// of the pins/settings win last-writer-wins (see `merging(local:remote:localHasPendingChange:)`).
+    /// Nil for records written by builds before this existed.
+    var editedAt: Date?
 
     var id: String { uuid }
 
@@ -122,7 +128,8 @@ struct Session: Codable, Equatable, Identifiable {
         lineupSort: Int? = nil,
         lineupGroupBy: Int? = nil,
         lineupGroupReversed: Bool = false,
-        manualLineupOrder: [String] = []
+        manualLineupOrder: [String] = [],
+        editedAt: Date? = nil
     ) {
         self.uuid = uuid
         self.storePlaylistUuid = storePlaylistUuid
@@ -138,11 +145,12 @@ struct Session: Codable, Equatable, Identifiable {
         self.lineupGroupBy = lineupGroupBy
         self.lineupGroupReversed = lineupGroupReversed
         self.manualLineupOrder = manualLineupOrder
+        self.editedAt = editedAt
     }
 
     enum CodingKeys: String, CodingKey {
         case uuid, storePlaylistUuid, feeder, autoAdd, autoFill, insertMode, lastInsertedUuid, lastUsed, pinnedEpisodeUuids, sortIndex, lineupSort
-        case lineupGroupBy, lineupGroupReversed, manualLineupOrder
+        case lineupGroupBy, lineupGroupReversed, manualLineupOrder, editedAt
     }
 
     // CRITICAL: same rule as Document.init(from:) — decode every defaulted key with
@@ -168,6 +176,45 @@ struct Session: Codable, Equatable, Identifiable {
         lineupGroupBy = try c.decodeIfPresent(Int.self, forKey: .lineupGroupBy)
         lineupGroupReversed = try c.decodeIfPresent(Bool.self, forKey: .lineupGroupReversed) ?? false
         manualLineupOrder = try c.decodeIfPresent([String].self, forKey: .manualLineupOrder) ?? []
+        editedAt = try c.decodeIfPresent(Date.self, forKey: .editedAt)
+    }
+
+    /// Fork: equal in everything a user edits — i.e. ignoring the `lastUsed` recency stamp and the
+    /// `editedAt` bookkeeping itself.
+    func hasSameEditableFields(as other: Session) -> Bool {
+        var a = self, b = other
+        a.lastUsed = nil; b.lastUsed = nil
+        a.editedAt = nil; b.editedAt = nil
+        return a == b
+    }
+
+    /// Fork: the field-wise merge a remote copy of a session applies through. The user-editable
+    /// fields travel as one group, won by the newer `editedAt`; `lastUsed` always takes the later
+    /// of the two. So a device that only stamped `lastUsed` (every playback start) can no longer
+    /// revert another device's newer pins/sort/settings, and an unsent local edit survives a fetch
+    /// of the older server copy.
+    ///
+    /// A side without `editedAt` (a record from an older build) can't be ordered: then the remote
+    /// wins as it always did, unless this device has a local change still waiting to upload — that
+    /// upload is about to win last-writer-wins on the server anyway, so reverting to the remote
+    /// copy in the meantime would only flash the edit away (and, on CloudKit, re-read and upload
+    /// the reverted value).
+    static func merging(local: Session?, remote: Session, localHasPendingChange: Bool) -> Session {
+        guard let local else { return remote }
+        let localWins: Bool
+        if let localEdited = local.editedAt, let remoteEdited = remote.editedAt {
+            localWins = localEdited >= remoteEdited
+        } else if remote.editedAt != nil {
+            localWins = false
+        } else {
+            localWins = localHasPendingChange
+        }
+        var merged = localWins ? local : remote
+        switch (local.lastUsed, remote.lastUsed) {
+        case let (l?, r?): merged.lastUsed = max(l, r)
+        case let (l, r): merged.lastUsed = l ?? r
+        }
+        return merged
     }
 }
 
@@ -203,6 +250,12 @@ final class SessionStore {
 
     struct Document: Codable, Equatable {
         var sessions: [Session] = []
+        /// Fork: store playlists whose session was deleted (here or on another device) while the
+        /// playlist itself may survive a while longer — so `adoptManualPlaylists` doesn't mint a
+        /// fresh manual session from it and resurrect the deleted session everywhere. Local-only
+        /// (never synced), bounded, and cleared for a store as soon as any session owns it again.
+        var tombstonedStoreUuids: [String] = []
+        private static let maxTombstonedStores = 500
 
         init() {}
 
@@ -214,14 +267,66 @@ final class SessionStore {
             } else {
                 sessions.append(session)
             }
+            if let store = session.storePlaylistUuid, !tombstonedStoreUuids.isEmpty {
+                tombstonedStoreUuids.removeAll { $0 == store }
+            }
         }
 
         mutating func deleteSession(uuid: String) {
+            let removed = sessions.filter { $0.uuid == uuid }
+            guard !removed.isEmpty else { return }
             sessions.removeAll { $0.uuid == uuid }
+            for store in removed.compactMap(\.storePlaylistUuid) where index(forStore: store) == nil {
+                tombstonedStoreUuids.removeAll { $0 == store }
+                tombstonedStoreUuids.append(store)
+            }
+            if tombstonedStoreUuids.count > Self.maxTombstonedStores {
+                tombstonedStoreUuids.removeFirst(tombstonedStoreUuids.count - Self.maxTombstonedStores)
+            }
+        }
+
+        /// The session owning a store. When a manual (`.none`) record and a real one both name the
+        /// same store (another device's session store adopted here before its record arrived), the
+        /// real one is the answer; the duplicate is merged away by `dedupeSessionsByIdentity`.
+        func index(forStore storePlaylistUuid: String) -> Int? {
+            var manual: Int?
+            for (i, session) in sessions.enumerated() where session.storePlaylistUuid == storePlaylistUuid {
+                if session.feeder != .none { return i }
+                if manual == nil { manual = i }
+            }
+            return manual
+        }
+
+        func index(forSmartPlaylistFeeder playlistUuid: String) -> Int? {
+            sessions.firstIndex {
+                if case .smartPlaylist(let uuid) = $0.feeder { return uuid == playlistUuid }
+                return false
+            }
+        }
+
+        func index(forPodcast podcastUuid: String) -> Int? {
+            sessions.firstIndex {
+                if case .podcast(let uuid) = $0.feeder { return uuid == podcastUuid }
+                return false
+            }
+        }
+
+        /// Stamps `editedAt` on every session whose user-editable fields this mutation changed (and
+        /// on brand-new rows that don't carry a stamp yet). A `lastUsed`-only change keeps its stamp.
+        mutating func stampEdits(since old: Document) {
+            let oldByUuid = Dictionary(old.sessions.map { ($0.uuid, $0) }, uniquingKeysWith: { first, _ in first })
+            let now = Date()
+            for i in sessions.indices {
+                if let before = oldByUuid[sessions[i].uuid] {
+                    if !before.hasSameEditableFields(as: sessions[i]) { sessions[i].editedAt = now }
+                } else if sessions[i].editedAt == nil {
+                    sessions[i].editedAt = now
+                }
+            }
         }
 
         enum CodingKeys: String, CodingKey {
-            case sessions
+            case sessions, tombstonedStoreUuids
         }
 
         // CRITICAL: decode every key with decodeIfPresent so a document written by an
@@ -233,6 +338,7 @@ final class SessionStore {
             // Element-wise lenient: a single unreadable session drops that session, not the store.
             sessions = (try c.decodeIfPresent([LenientlyDecoded<Session>].self, forKey: .sessions) ?? [])
                 .compactMap(\.value)
+            tombstonedStoreUuids = (try? c.decodeIfPresent([String].self, forKey: .tombstonedStoreUuids)) ?? []
         }
     }
 
@@ -262,16 +368,17 @@ final class SessionStore {
     }
 
     func session(forStore storePlaylistUuid: String) -> Session? {
-        queue.sync { document.sessions.first { $0.storePlaylistUuid == storePlaylistUuid } }
+        queue.sync { document.index(forStore: storePlaylistUuid).map { document.sessions[$0] } }
     }
 
     func session(forPodcast podcastUuid: String) -> Session? {
-        queue.sync {
-            document.sessions.first {
-                if case .podcast(let uuid) = $0.feeder { return uuid == podcastUuid }
-                return false
-            }
-        }
+        queue.sync { document.index(forPodcast: podcastUuid).map { document.sessions[$0] } }
+    }
+
+    /// Fork: whether a store playlist's session was deleted, so `adoptManualPlaylists` must not
+    /// re-create it from the surviving playlist.
+    func isStoreTombstoned(_ storePlaylistUuid: String) -> Bool {
+        queue.sync { document.tombstonedStoreUuids.contains(storePlaylistUuid) }
     }
 
     var globalInbox: Session {
@@ -297,12 +404,7 @@ final class SessionStore {
     }
 
     func session(forSmartPlaylistFeeder playlistUuid: String) -> Session? {
-        queue.sync {
-            document.sessions.first {
-                if case .smartPlaylist(let uuid) = $0.feeder { return uuid == playlistUuid }
-                return false
-            }
-        }
+        queue.sync { document.index(forSmartPlaylistFeeder: playlistUuid).map { document.sessions[$0] } }
     }
 
     func upsert(_ session: Session) {
@@ -325,42 +427,52 @@ final class SessionStore {
     /// Stamps last-used for whichever session the playback-session uuid names (a
     /// store, a fed lens, or a podcast) — feeds the Switch Session sheet's recency
     /// ordering.
+    ///
+    /// Fork: this and the per-field mutators below resolve AND change the live row inside one
+    /// store-queue transaction. They used to read a copy outside the queue and `upsert` it whole,
+    /// so a concurrent mutation in between (an add on a background queue, a sync-side dedupe) was
+    /// silently reverted.
     func markUsed(playbackUuid: String) {
-        guard var session = session(forStore: playbackUuid)
-            ?? session(forSmartPlaylistFeeder: playbackUuid)
-            ?? session(forPodcast: playbackUuid) else { return }
-        session.lastUsed = Date()
-        upsert(session)
+        mutate { document in
+            guard let index = document.index(forStore: playbackUuid)
+                ?? document.index(forSmartPlaylistFeeder: playbackUuid)
+                ?? document.index(forPodcast: playbackUuid) else { return }
+            document.sessions[index].lastUsed = Date()
+        }
+    }
+
+    /// Mutates the live row for `sessionUuid` in one transaction; a no-op when it doesn't exist
+    /// (or when the transform changes nothing).
+    func mutateExistingSession(uuid sessionUuid: String, _ transform: (inout Session) -> Void) {
+        mutate { document in
+            guard let index = document.sessions.firstIndex(where: { $0.uuid == sessionUuid }) else { return }
+            transform(&document.sessions[index])
+        }
     }
 
     /// Persists the fill mode for a session — Automatic (feeders gather covered
     /// episodes) vs Manual (episodes join only via explicit user adds).
     func setAutoFill(_ autoFill: Bool, for sessionUuid: String) {
-        guard var session = session(uuid: sessionUuid), session.autoFill != autoFill else { return }
-        session.autoFill = autoFill
-        upsert(session)
+        mutateExistingSession(uuid: sessionUuid) { $0.autoFill = autoFill }
     }
 
     /// Pins episodes in a session — a pin marks an explicit USER add, which the
     /// feeder's prune (`reconcileStoreToFeeder`) must never remove. No-op when every
     /// uuid is already pinned.
     func pin(episodeUuids: [String], for sessionUuid: String) {
-        guard var session = session(uuid: sessionUuid) else { return }
-        let toAdd = episodeUuids.filter { !session.pinnedEpisodeUuids.contains($0) }
-        guard !toAdd.isEmpty else { return }
-        session.pinnedEpisodeUuids.append(contentsOf: toAdd)
-        upsert(session)
+        mutateExistingSession(uuid: sessionUuid) { session in
+            let toAdd = episodeUuids.filter { !session.pinnedEpisodeUuids.contains($0) }
+            session.pinnedEpisodeUuids.append(contentsOf: toAdd)
+        }
     }
 
     /// Unpins episodes — called whenever members leave a lineup, so pins never
     /// outlive membership and a later re-gather behaves normally. No-op when none
     /// of the uuids are pinned.
     func unpin(episodeUuids: [String], for sessionUuid: String) {
-        guard var session = session(uuid: sessionUuid), !session.pinnedEpisodeUuids.isEmpty else { return }
-        let remaining = session.pinnedEpisodeUuids.filter { !episodeUuids.contains($0) }
-        guard remaining.count != session.pinnedEpisodeUuids.count else { return }
-        session.pinnedEpisodeUuids = remaining
-        upsert(session)
+        mutateExistingSession(uuid: sessionUuid) { session in
+            session.pinnedEpisodeUuids.removeAll { episodeUuids.contains($0) }
+        }
     }
 
     /// Removes the session row. The store playlist and any feeder playlist are the
@@ -400,6 +512,7 @@ final class SessionStore {
             let old = document
             block(&document)
             guard old != document else { return false }
+            document.stampEdits(since: old)
             save()
             if let handler = cloudDiffHandler {
                 handler(SessionStoreSnapshot(document: old), SessionStoreSnapshot(document: document))
@@ -428,8 +541,71 @@ final class SessionStore {
         applyRemote { $0.upsertSession(session) }
     }
 
+    /// Fork: applies a remote copy through the field-wise merge (`Session.merging`) against the LIVE
+    /// row, in one transaction. Returns what is stored afterwards. When that differs from `remote`,
+    /// this device holds something the remote side lacks and the caller should upload it. With
+    /// `onlyIfPresent`, a session that no longer exists locally stays absent (returns nil).
+    @discardableResult
+    func applyRemoteMerge(_ remote: Session, localHasPendingChange: Bool, onlyIfPresent: Bool = false) -> Session? {
+        var stored: Session?
+        applyRemote { document in
+            let local = document.sessions.first { $0.uuid == remote.uuid }
+            if onlyIfPresent, local == nil { return }
+            let merged = Session.merging(local: local, remote: remote, localHasPendingChange: localHasPendingChange)
+            document.upsertSession(merged)
+            stored = merged
+        }
+        return stored
+    }
+
     func applyRemoteDelete(sessionUuid: String) {
-        applyRemote { $0.deleteSession(uuid: sessionUuid) }
+        var deleted: Session?
+        applyRemote { document in
+            deleted = document.sessions.first { $0.uuid == sessionUuid }
+            document.deleteSession(uuid: sessionUuid)
+        }
+        if let deleted { clearPlaybackPointerIfOrphaned(by: deleted) }
+    }
+
+    /// Fork: another device deleted a session. When it was the ACTIVE one, the playback pointer would
+    /// otherwise keep naming a lineup that no longer exists. Checked a beat later and against the
+    /// live store, so a record that was merely re-keyed or merged (its store still owned by a
+    /// surviving session, possibly arriving in the same batch) doesn't drop the pointer.
+    private func clearPlaybackPointerIfOrphaned(by deleted: Session) {
+        var candidates = Set<String>()
+        if let store = deleted.storePlaylistUuid { candidates.insert(store) }
+        if case .smartPlaylist(let feederUuid) = deleted.feeder { candidates.insert(feederUuid) }
+        guard !candidates.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard let pointer = Settings.playbackSession, candidates.contains(pointer.uuid) else { return }
+            switch pointer.type {
+            case .podcast:
+                return // a podcast pointer plays the podcast itself, which the delete didn't touch
+            case .playlist:
+                guard self.session(forStore: pointer.uuid) == nil else { return }
+            case .smartPlaylist:
+                // A user's own smart playlist outlives the session it fed; only a dead one orphans.
+                guard self.session(forSmartPlaylistFeeder: pointer.uuid) == nil,
+                      DataManager.shared.findPlaylist(uuid: pointer.uuid).map({ $0.wasDeleted }) ?? true else { return }
+            }
+            FileLog.shared.addMessage("SessionStore: the active session was deleted on another device, clearing the playback pointer")
+            Settings.playbackSession = nil
+        }
+    }
+
+    // MARK: - Remote sync readiness
+
+    private var remoteSyncSettledFlag = false
+
+    /// Fork: set by the active sync engine once its first fetch since launch has applied. Until then
+    /// a store playlist that arrived through Pocket Casts' own sync may simply be another device's
+    /// session whose record hasn't landed yet (see `SessionManager.adoptManualPlaylists`).
+    var remoteSyncSettled: Bool {
+        queue.sync { remoteSyncSettledFlag }
+    }
+
+    func markRemoteSyncSettled() {
+        queue.sync { remoteSyncSettledFlag = true }
     }
 
     private func load() {
