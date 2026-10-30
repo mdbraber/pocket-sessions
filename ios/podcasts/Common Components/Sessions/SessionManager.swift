@@ -228,8 +228,22 @@ class SessionManager {
         }
         let pinned = Set(session.pinnedEpisodeUuids).intersection(currentSet)
 
-        let toRemove = current.filter { !domainSet.contains($0) && !pinned.contains($0) }
-        let toAdd = domain.filter { !currentSet.contains($0) && shelved.contains($0) }
+        // Fork: like the Episodes-per-Session trim, the prune never takes the playing episode or a
+        // started one — an "Unplayed" feeder would otherwise yank an episode mid-listen the moment
+        // playing it made it partially played.
+        let playingUuid = PlaybackManager.shared.currentEpisode?.uuid
+        let toRemove = current.filter { uuid in
+            guard !domainSet.contains(uuid), !pinned.contains(uuid), uuid != playingUuid else { return false }
+            return DataManager.shared.findEpisode(uuid: uuid)?.inProgress() != true
+        }
+        // Fork: gathering is automatic, so it only takes episodes still to be played. Shelved
+        // candidates include manual playlists that keep played/archived episodes, and adding them
+        // would unplay/unarchive them behind the user's back (addToLineup's add-means-play rule).
+        let toAdd = domain.filter { uuid in
+            guard !currentSet.contains(uuid), shelved.contains(uuid),
+                  let episode = DataManager.shared.findEpisode(uuid: uuid) else { return false }
+            return PlaybackSession.isPlayable(episode)
+        }
 
         if !toRemove.isEmpty {
             removeFromLineup(episodeUuids: toRemove, session: session)
@@ -763,15 +777,31 @@ class SessionManager {
     /// covers the Up Next card, the Session tabs, and multi-select alike.
     func removeFromLineup(episodeUuids: [String], session: Session) {
         guard let store = store(for: session) else { return }
+        // Fork: only the session actually playing the episode moves on, and it continues with the
+        // episode AFTER it — picked before the delete, while the removed one can still anchor it.
+        let next = nextSessionEpisodeIfRemovingPlaying(episodeUuids: episodeUuids, storeUuid: store.uuid)
         DataManager.shared.deleteEpisodes(episodeUuids, from: store) // already marks the playlist dirty
         // Pins never outlive membership: leaving the lineup unpins, so a later
         // re-gather behaves normally.
         SessionStore.shared.unpin(episodeUuids: episodeUuids, for: session.uuid)
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: store)
 
-        if let playing = PlaybackManager.shared.currentEpisode, episodeUuids.contains(playing.uuid) {
-            PlaybackManager.shared.removeIfPlayingOrQueued(episode: playing, fireNotification: true, userInitiated: true)
+        if let next {
+            PlaybackManager.shared.currentSessionEpisodeLeftLineup(sessionUuid: store.uuid, next: next.next)
         }
+    }
+
+    private struct PlayingSessionRemoval { let next: BaseEpisode? }
+
+    /// Fork: when `episodeUuids` include the episode playing FROM the session whose store is
+    /// `storeUuid`, the episode the session should continue with (`episode` nil when nothing is
+    /// left). nil when the removal doesn't touch what's playing — the episode plays from Up Next or
+    /// from another session — so playback is left alone.
+    private func nextSessionEpisodeIfRemovingPlaying(episodeUuids: [String], storeUuid: String) -> PlayingSessionRemoval? {
+        guard PlaybackManager.shared.isPlayingSessionEpisode,
+              let playback = Settings.playbackSession, playback.uuid == storeUuid,
+              let playing = PlaybackManager.shared.currentEpisode, episodeUuids.contains(playing.uuid) else { return nil }
+        return PlayingSessionRemoval(next: playback.nextEpisode(after: playing.uuid, excluding: Set(episodeUuids)))
     }
 
     // MARK: - Fork: direct-add pin bookkeeping
@@ -955,19 +985,23 @@ class SessionManager {
     /// now it's one — the slow swipe.
     private func removeFromSessionStores(episodeUuids: [String], sessions: [Session]) {
         guard !sessions.isEmpty else { return }
-        var removedPlaying = false
+        // Fork: only a removal from the session PLAYING the episode moves playback on (see
+        // removeFromLineup) — at most one of these sessions can be it.
+        var playingSessionNext: (storeUuid: String, episode: BaseEpisode?)?
         for session in sessions {
             guard let store = store(for: session) else { continue }
             let members = Set(SessionFeederEngine.storeMemberUuids(for: session))
             let toRemove = episodeUuids.filter { members.contains($0) }
             guard !toRemove.isEmpty else { continue }
+            if let next = nextSessionEpisodeIfRemovingPlaying(episodeUuids: toRemove, storeUuid: store.uuid) {
+                playingSessionNext = (store.uuid, next.next)
+            }
             DataManager.shared.deleteEpisodes(toRemove, from: store) // marks the store dirty
             SessionStore.shared.unpin(episodeUuids: toRemove, for: session.uuid) // pins never outlive membership
-            if let playing = PlaybackManager.shared.currentEpisode, toRemove.contains(playing.uuid) { removedPlaying = true }
         }
         SessionMembership.shared.invalidate()
-        if removedPlaying, let playing = PlaybackManager.shared.currentEpisode {
-            PlaybackManager.shared.removeIfPlayingOrQueued(episode: playing, fireNotification: true, userInitiated: true)
+        if let playingSessionNext {
+            PlaybackManager.shared.currentSessionEpisodeLeftLineup(sessionUuid: playingSessionNext.storeUuid, next: playingSessionNext.episode)
         }
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged)
     }
