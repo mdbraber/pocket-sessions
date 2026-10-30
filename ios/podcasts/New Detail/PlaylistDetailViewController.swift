@@ -89,7 +89,7 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
     @MainActor
     var isMultiSelectEnabled = false {
         didSet {
-            setEnclosingTabBarHidden(isMultiSelectEnabled, animated: false)
+            setHidesEnclosingTabBar(isMultiSelectEnabled, animated: false)
             tableView.beginUpdates()
             tableView.setEditing(isMultiSelectEnabled, animated: true)
             insetAdjuster.isMultiSelectEnabled = isMultiSelectEnabled
@@ -108,7 +108,7 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
                     tableView.selectIndexPath(selectedIndexPath)
                     longPressMultiSelectIndexPath = nil
                 }
-                multiSelectFooterBottomConstraint.constant = Constants.effectiveFooterViewPadding
+                multiSelectFooterBottomConstraint.constant = LiquidGlass.isEnabled ? 17 : Constants.effectiveFooterViewPadding
             } else {
                 track(.filterMultiSelectExited)
                 multiSelectFooter.isHidden = true
@@ -125,7 +125,6 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
         }
     }
 
-    var keyBoardHeight: CGFloat = .zero
     var multiSelectGestureInProgress = false
     var longPressMultiSelectIndexPath: IndexPath?
     var multiSelectActionInProgress = false
@@ -197,6 +196,7 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
 
         super.viewDidLoad()
 
+        view.keyboardLayoutGuide.usesBottomSafeArea = false
         setupContent()
         setupNavigation()
         setupRefreshControl()
@@ -240,7 +240,8 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
         super.viewDidLayoutSubviews()
 
         let multiSelectFooterOffset: CGFloat = isMultiSelectEnabled ? 80 : 0
-        let keyBoardHeight = viewModel.isSearching ? keyBoardHeight : 0
+        let keyboardHeight = max(0, view.bounds.maxY - view.keyboardLayoutGuide.layoutFrame.minY)
+        let keyBoardHeight = viewModel.isSearching ? keyboardHeight : 0
         // Under Liquid Glass effectiveMiniPlayerOffset is 0 (the pill rides the safe area), but it
         // overhangs the table here — top up the measured overlap so the last row clears the pill.
         tableView.contentInset.bottom = Constants.effectiveMiniPlayerOffset + tableView.miniPlayerOverlapClearance() + multiSelectFooterOffset + keyBoardHeight
@@ -345,7 +346,8 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
         multiSelectFooter = MultiSelectFooterView(frame: .zero)
         view.addSubview(multiSelectFooter)
 
-        multiSelectFooterBottomConstraint = view.safeAreaLayoutGuide.bottomAnchor.constraint(equalTo: multiSelectFooter.bottomAnchor)
+        let multiSelectFooterBottomAnchor = LiquidGlass.isEnabled ? view.bottomAnchor : view.safeAreaLayoutGuide.bottomAnchor
+        multiSelectFooterBottomConstraint = multiSelectFooterBottomAnchor.constraint(equalTo: multiSelectFooter.bottomAnchor)
 
         NSLayoutConstraint.activate([
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -563,8 +565,7 @@ class PlaylistDetailViewController: PCViewController, UIScrollViewDelegate {
         // Disable drag-to-dismiss gesture to ensure viewModel reload is called
         vc.isModalInPresentation = true
 
-        let navVC = SJUIUtils.navController(for: vc)
-        present(navVC, animated: true, completion: nil)
+        present(vc, animated: true, completion: nil)
     }
 
     // MARK: - Scroll handling

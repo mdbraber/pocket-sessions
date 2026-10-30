@@ -9,8 +9,11 @@ import SJUtils
 class ImageManager {
     static let shared = ImageManager()
 
-    // cache for network images
-    private var networkImageCache = ImageCache(name: "networkImageCache")
+    private static let originalDataSerializer: DefaultCacheSerializer = {
+        var serializer = DefaultCacheSerializer()
+        serializer.preferCacheOriginalData = true
+        return serializer
+    }()
 
     // search image cache, we limit this to 10MBs
     private var searchImageCache = ImageCache(name: "generalImageCache")
@@ -30,6 +33,7 @@ class ImageManager {
         subscribedPodcastsCache.diskStorage.config.sizeLimit = UInt(400.megabytes)
         #endif
         subscribedPodcastsCache.diskStorage.config.expiration = .days(365) // cache artwork for a full year, so that users don't have their artwork disappeared
+        subscribedPodcastsCache.memoryStorage.config.totalCostLimit = 100.megabytes
         return subscribedPodcastsCache
     }()
 
@@ -44,6 +48,7 @@ class ImageManager {
         let cache = ImageCache(name: "discoverVideoThumbnailCache")
         cache.diskStorage.config.expiration = .days(10)
         cache.diskStorage.config.sizeLimit = UInt(50.megabytes)
+        cache.memoryStorage.config.totalCostLimit = 25.megabytes
         return cache
     }()
 
@@ -57,15 +62,18 @@ class ImageManager {
     private var failedEmbeddedLookups = [] as [String]
 
     init() {
-        networkImageCache.diskStorage.config.expiration = .days(56) // 8 weeks
-
         searchImageCache.diskStorage.config.sizeLimit = UInt(10.megabytes)
+        searchImageCache.memoryStorage.config.totalCostLimit = 15.megabytes
 
         userEpisodeCache.diskStorage.config.sizeLimit = UInt(10.megabytes)
         userEpisodeCache.diskStorage.config.expiration = .days(365)
+        userEpisodeCache.memoryStorage.config.totalCostLimit = 15.megabytes
 
         discoverCache.diskStorage.config.expiration = .days(10)
         discoverCache.diskStorage.config.sizeLimit = UInt(50.megabytes)
+        discoverCache.memoryStorage.config.totalCostLimit = 40.megabytes
+
+        KingfisherManager.shared.cache.memoryStorage.config.totalCostLimit = 50.megabytes
 
         NotificationCenter.default.addObserver(self, selector: #selector(podcastAddedNotification(notification:)), name: Constants.Notifications.podcastAdded, object: nil)
     }
@@ -106,13 +114,8 @@ class ImageManager {
 
     func storeDiscoverVideoThumbnail(for imageUrl: String, image: UIImage) async -> Bool {
         await withCheckedContinuation { continuation in
-            self.discoverVideoThumbnailCache.store(image, forKey: imageUrl) { result in
-                switch result.diskCacheResult {
-                case .success:
-                    continuation.resume(returning: true)
-                case .failure:
-                    continuation.resume(returning: false)
-                }
+            self.store(image, forKey: imageUrl, in: self.discoverVideoThumbnailCache) { didStoreToDisk in
+                continuation.resume(returning: didStoreToDisk)
             }
         }
     }
@@ -215,8 +218,12 @@ class ImageManager {
 
         do {
             let data = try Data(contentsOf: cache.diskStorage.cacheFileURL(forKey: key))
-            let image = UIImage(data: data)
+            guard let image = UIImage(data: data) else {
+                try? cache.diskStorage.remove(forKey: key)
+                return nil
+            }
 
+            cache.store(image, forKey: key, toDisk: false)
             return image
         } catch {
             FileLog.shared.addMessage("retrieveImageFromCache, exception caught while loading cached image from disk")
@@ -259,9 +266,21 @@ class ImageManager {
         }
     }
 
-    func save(_ image: UIImage, for episodeUuid: String) {
-        subscribedPodcastsCache.store(image, forKey: episodeUuid) { _ in
+    func save(_ image: UIImage, original: Data? = nil, for episodeUuid: String) {
+        store(image, original: original, forKey: episodeUuid, in: subscribedPodcastsCache) { _ in
             NotificationCenter.postOnMainThread(notification: .episodeEmbeddedArtworkLoaded)
+        }
+    }
+
+    func store(_ image: UIImage, original: Data? = nil, forKey key: String, in cache: ImageCache, completion: ((Bool) -> Void)? = nil) {
+        guard let data = original ?? image.dataForImageCache else {
+            cache.store(image, forKey: key, toDisk: false)
+            completion?(false)
+            return
+        }
+
+        cache.store(image, original: data, forKey: key, cacheSerializer: Self.originalDataSerializer) { result in
+            completion?((try? result.diskCacheResult.get()) != nil)
         }
     }
 
@@ -417,7 +436,7 @@ class ImageManager {
 
     /// Clears every image cache, memory and disk. Used by tvOS logout.
     func clearAllImageCaches() {
-        let caches = [networkImageCache, searchImageCache, subscribedPodcastsCache, userEpisodeCache, discoverCache, discoverVideoThumbnailCache]
+        let caches = [searchImageCache, subscribedPodcastsCache, userEpisodeCache, discoverCache, discoverVideoThumbnailCache]
         for cache in caches {
             cache.clearMemoryCache()
             cache.clearDiskCache()
@@ -563,6 +582,10 @@ class ImageManager {
         // but that's about 8x slower, which sucks because this gets called a lot in table views, oh well
     }
 
+    // TODO: Modernization - These sizes read UIScreen.main, which assumes one display. The URLs they pick are
+    // also the cache keys that cacheAllPodcastImages() and clearCache(podcastUuid:recacheWhenDone:) rebuild with
+    // no view in scope, so sizing from each caller's traitCollection.displayScale and width would split the
+    // offline cache. Decide how cached sizes are keyed first, then take the trait collection from the caller.
     class func sizeFor(imageSize: PodcastThumbnailSize) -> Int {
         switch imageSize {
         case .list:
@@ -575,6 +598,17 @@ class ImageManager {
             return Int(round(shortestSide * UIScreen.main.scale / 3.0))
         case .page, .detail:
             return Int(320.0 * UIScreen.main.scale)
+        }
+    }
+}
+
+private extension UIImage {
+    var dataForImageCache: Data? {
+        switch cgImage?.alphaInfo {
+        case .some(.none), .some(.noneSkipFirst), .some(.noneSkipLast):
+            return jpegData(compressionQuality: 0.9)
+        default:
+            return pngData()
         }
     }
 }

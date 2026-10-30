@@ -26,7 +26,7 @@ class UploadedViewController: PCViewController, UserEpisodeDetailProtocol {
 
     var uploadedEpisodes = [UserEpisode]() {
         didSet {
-            refreshContentUnavailable()
+            setNeedsUpdateContentUnavailableConfiguration()
         }
     }
     let headerView = UploadedStorageHeaderView()
@@ -34,19 +34,19 @@ class UploadedViewController: PCViewController, UserEpisodeDetailProtocol {
     private var tableRefreshController: UploadedFilesRefreshController?
     var userEpisodeDetailVC: UserEpisodeDetailViewController?
 
-    private func refreshContentUnavailable() {
+    override func updateContentUnavailableConfiguration(using state: UIContentUnavailableConfigurationState) {
         var config: UIContentConfiguration?
 
         if uploadedEpisodes.isEmpty {
             let title = L10n.fileUploadNoFilesTitle
             let message = L10n.fileUploadNoFilesDescription
             config = ContentUnavailableConfiguration.emptyState(title: title, message: message, icon: { Image("profile_files") }, actions: [
-                .init(title: L10n.fileUploadAddFile) {
-                    self.addFile()
+                .init(title: L10n.fileUploadAddFile) { [weak self] in
+                    self?.addFile()
                 },
                 .init(id: L10n.fileUploadNoFilesHelper) {
-                    Button(action: {
-                        self.howTo()
+                    Button(action: { [weak self] in
+                        self?.howTo()
                     }, label: {
                         Text(L10n.fileUploadNoFilesHelper)
                             .font(.body)
@@ -62,7 +62,7 @@ class UploadedViewController: PCViewController, UserEpisodeDetailProtocol {
     var isMultiSelectEnabled = false {
         didSet {
             setupNavBar()
-            setEnclosingTabBarHidden(isMultiSelectEnabled, animated: false)
+            setHidesEnclosingTabBar(isMultiSelectEnabled, animated: false)
             uploadsTable.beginUpdates()
             uploadsTable.setEditing(isMultiSelectEnabled, animated: true)
             insetAdjuster.isMultiSelectEnabled = isMultiSelectEnabled
@@ -110,6 +110,7 @@ class UploadedViewController: PCViewController, UserEpisodeDetailProtocol {
 
         registerCells()
         title = L10n.files
+        (view as? ThemeableView)?.style = .primaryUi02
 
         if SubscriptionHelper.hasActiveSubscription() {
             let controller = UploadedFilesRefreshController(source: .files)

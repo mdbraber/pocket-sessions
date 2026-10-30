@@ -550,6 +550,7 @@ public enum AnalyticsEvent: String {
 
     case episodeDetailShown
     case episodeDetailShowNotesLinkTapped
+    case episodeDetailShowNotesTimestampTapped
     case episodeDetailPodcastNameTapped
     case episodeDetailDismissed
     case episodeDetailTabChanged
@@ -812,8 +813,6 @@ public enum AnalyticsEvent: String {
     // MARK: - Welcome View
 
     case welcomeShown
-    case welcomeImportTapped
-    case welcomeDiscoverTapped
     case welcomeDismissed
 
     // MARK: - Import
@@ -965,8 +964,6 @@ public enum AnalyticsEvent: String {
 
     // MARK: - Referrals
 
-    case referralTooltipShow
-    case referralTooltipTapped
     case referralShareScreenShown
     case referralShareScreenDismissed
     case referralPassShared

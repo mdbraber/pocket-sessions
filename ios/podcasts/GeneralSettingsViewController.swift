@@ -109,11 +109,11 @@ class GeneralSettingsViewController: PCViewController, UITableViewDelegate, UITa
             cell.timeStepper.maximumValue = 40.minutes
             cell.configureAccessibilityLabel(text: cellLabelText, time: jumpFwdAmount)
 
-            cell.onValueChanged = { [weak self] value in
+            cell.onValueChanged = { [weak self, weak cell] value in
                 let newValue = Int(value)
                 Settings.skipForwardTime = newValue
-                cell.cellSecondaryLabel.text = L10n.timeShorthand(newValue)
-                cell.configureAccessibilityLabel(text: cellLabelText, time: newValue)
+                cell?.cellSecondaryLabel.text = L10n.timeShorthand(newValue)
+                cell?.configureAccessibilityLabel(text: cellLabelText, time: newValue)
 
                 NotificationCenter.postOnMainThread(notification: Constants.Notifications.skipTimesChanged)
 
@@ -137,11 +137,11 @@ class GeneralSettingsViewController: PCViewController, UITableViewDelegate, UITa
             cell.timeStepper.maximumValue = 40.minutes
             cell.configureAccessibilityLabel(text: cellLabelText, time: skipBackAmount)
 
-            cell.onValueChanged = { [weak self] value in
+            cell.onValueChanged = { [weak self, weak cell] value in
                 let newValue = Int(value)
                 Settings.skipBackTime = newValue
-                cell.cellSecondaryLabel.text = L10n.timeShorthand(newValue)
-                cell.configureAccessibilityLabel(text: cellLabelText, time: newValue)
+                cell?.cellSecondaryLabel.text = L10n.timeShorthand(newValue)
+                cell?.configureAccessibilityLabel(text: cellLabelText, time: newValue)
 
                 NotificationCenter.postOnMainThread(notification: Constants.Notifications.skipTimesChanged)
 
@@ -500,7 +500,7 @@ class GeneralSettingsViewController: PCViewController, UITableViewDelegate, UITa
         case .playUpNextOnTap:
             return Settings.playUpNextOnTap ? L10n.settingsGeneralUpNextTapOnSubtitle : L10n.settingsGeneralUpNextTapOffSubtitle
         case .extraMediaActions:
-            return L10n.settingsGeneralPlayBackActionsSubtitle
+            return L10n.settingsGeneralPlayBackActionsSubtitleDevice
         case .legacyBluetooth:
             return L10n.settingsGeneralLegacyBluetoothSubtitle
         case .multiSelectGesture:
@@ -518,7 +518,7 @@ class GeneralSettingsViewController: PCViewController, UITableViewDelegate, UITa
         case .autoRestartSleepTimer:
             return L10n.autoRestartSleepTimerDescription
         case .shakeToRestartSleepTimer:
-            return L10n.shakeToRestartSleepTimerDescription
+            return L10n.shakeToRestartSleepTimerDescriptionDevice
         case .voiceBoostN:
             return L10n.settingsGeneralVoiceBoostNSubtitle
         case .whatsNewUnreadDot:

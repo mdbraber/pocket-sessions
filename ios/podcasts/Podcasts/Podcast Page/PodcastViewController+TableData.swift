@@ -459,6 +459,7 @@ extension PodcastViewController: UITableViewDataSource, UITableViewDelegate {
                 Analytics.track(.podcastScreenPodrollPodcastTapped, properties: properties)
                 let info = PodcastInfo(selectedPodcast)
                 let podcastController = PodcastViewController(podcastInfo: info, existingImage: nil)
+                podcastController.screenSource = .podcastScreen
                 navigationController?.pushViewController(podcastController, animated: true)
             case .podcasts:
                 guard let selectedPodcast = recommendations?.podcasts?[indexPath.row] else { return }
@@ -472,6 +473,7 @@ extension PodcastViewController: UITableViewDataSource, UITableViewDelegate {
                 Analytics.track(.podcastScreenYouMightLikeTapped, properties: properties)
                 let info = PodcastInfo(selectedPodcast)
                 let podcastController = PodcastViewController(podcastInfo: info, existingImage: nil)
+                podcastController.screenSource = .podcastScreen
                 navigationController?.pushViewController(podcastController, animated: true)
             }
         }

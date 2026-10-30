@@ -25,12 +25,4 @@ class NewPlaylistCellViewModel: ObservableObject {
     /// Fork: the overview's badge — replaces the plain count when a type is chosen.
     @Published var badgeType: BadgeType = .off
     @Published var badgeCount: Int = 0
-
-    var isBelowEpisodeLimit: Bool {
-#if DEBUG
-        episodesCount < Settings.debugPlaylistsLimit
-#else
-        episodesCount < Constants.Limits.maxFilterItems
-#endif
-    }
 }

@@ -12,7 +12,7 @@ extension PlaylistDetailViewController: SwipeTableViewCellDelegate, SwipeHandler
               let episode = viewModel.listEpisode(at: indexPath)?.episode else { return nil }
 
         let rowSection = viewModel.section(at: indexPath.section)
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             // Episodes rows use the shared triage vocabulary (the dot lives there, so
             // swiping it away must clear it); Session lineup rows keep the queue actions.
@@ -104,7 +104,7 @@ extension PlaylistDetailViewController: SwipeTableViewCellDelegate, SwipeHandler
     func tableView(_ tableView: UITableView, editActionsOptionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> SwipeOptions {
         var options = SwipeOptions()
 
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             options.expansionStyle = .selection
         case .right:

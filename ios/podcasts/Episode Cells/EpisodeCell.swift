@@ -40,7 +40,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
     @IBOutlet var bottomDivider: ThemeDividerView!
     @IBOutlet var bottomDividerHeightConstraint: NSLayoutConstraint! {
         didSet {
-            bottomDividerHeightConstraint.constant = 1.0 / UIScreen.main.scale
+            applyHairlineWidth(to: bottomDividerHeightConstraint)
         }
     }
 
@@ -62,12 +62,14 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
                 let divider = ThemeDividerView()
                 divider.translatesAutoresizingMaskIntoConstraints = false
                 contentView.addSubview(divider)
+                let heightConstraint = divider.heightAnchor.constraint(equalToConstant: hairlineWidth)
                 NSLayoutConstraint.activate([
-                    divider.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale),
+                    heightConstraint,
                     divider.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
                     divider.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
                     divider.topAnchor.constraint(equalTo: contentView.topAnchor)
                 ])
+                applyHairlineWidth(to: heightConstraint)
                 topDivider = divider
             }
             topDivider?.isHidden = !showsTopDivider
@@ -571,6 +573,9 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         desc.append(title)
         desc.append(info)
 
+        if episode.played() {
+            desc.append(L10n.statusPlayed)
+        }
         if episode.downloaded(pathFinder: DownloadManager.shared) {
             desc.append(L10n.statusDownloaded)
         } else if episode.downloadFailed() {
@@ -707,7 +712,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         guard window != nil, let current = episode,
               PlaybackManager.shared.isCurrentEpisode(uuid: current.uuid),
               let fresh = reloadEpisode() else { return }
-        fresh.playedUpTo = PlaybackManager.shared.currentTime()
+        fresh.playedUpTo = PlaybackManager.shared.currentTime
         episode = fresh
         populate(progressOnly: true)
     }
@@ -1069,7 +1074,7 @@ extension BaseEpisode {
     var playedFraction: CGFloat {
         guard duration > 0 else { return 0 }
         let time = PlaybackManager.shared.isCurrentEpisode(uuid: uuid)
-            ? PlaybackManager.shared.currentTime()
+            ? PlaybackManager.shared.currentTime
             : playedUpTo
         return CGFloat(min(1, max(0, time / duration)))
     }

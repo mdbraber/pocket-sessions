@@ -59,11 +59,11 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         self.episode = episode
     }
 
-    func isReadyToPlay() -> Bool {
+    var isReadyToPlay: Bool {
         audioReadTask != nil && audioPlayTask != nil
     }
 
-    func playing() -> Bool {
+    var isPlaying: Bool {
         if aboutToPlay.value { return true }
 
         if let player {
@@ -157,7 +157,13 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
             // Store sample rate for AudioReadTask (useVoiceBoostN already set above)
             strongSelf.audioFileSampleRate = strongSelf.audioFile!.fileFormat.sampleRate
 
-            strongSelf.startReadAndPlayThreads()
+            do {
+                try strongSelf.startReadAndPlayThreads()
+            } catch {
+                strongSelf.playerLock.unlock()
+                PlaybackManager.shared.playbackDidFail(error: .fileCorrupted(logMessage: error.localizedDescription), fallbackToDefaultPlayer: true)
+                return
+            }
             do {
                 strongSelf.engine?.prepare()
                 try strongSelf.engine?.start()
@@ -207,7 +213,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         PlaybackManager.shared.playerDidRequestTermination()
     }
 
-    func playbackRate() -> Double {
+    var playbackRate: Double {
         playbackSpeed
     }
 
@@ -240,7 +246,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         }
     }
 
-    func currentTime() -> TimeInterval {
+    var currentTime: TimeInterval {
         if seeking {
             return lastSeekTime
         }
@@ -260,7 +266,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         return nil
     }
 
-    func duration() -> TimeInterval {
+    var duration: TimeInterval {
         if let audioFile {
             return (Double(cachedFrameCount) / audioFile.fileFormat.sampleRate)
         }
@@ -296,7 +302,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         audioPlayTask?.shutdown()
         playBufferManager?.removeAll()
 
-        if playing() {
+        if isPlaying {
             player?.pause()
         }
 
@@ -305,24 +311,24 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
         engine?.stop()
     }
 
-    func supportsGoogleCast() -> Bool {
+    var supportsGoogleCast: Bool {
         false
     }
 
     // we only ever play downloaded content, so we're never buffering or worry about future buffer
-    func buffering() -> Bool {
+    var isBuffering: Bool {
         false
     }
 
-    func futureBufferAvailable() -> TimeInterval {
-        duration() - currentTime()
+    var futureBufferAvailable: TimeInterval {
+        duration - currentTime
     }
 
-    func shouldBePlaying() -> Bool {
+    var shouldBePlaying: Bool {
         shouldKeepPlaying.value
     }
 
-    func internalPlayerForVideoPlayback() -> AVPlayer? {
+    var internalPlayerForVideoPlayback: AVPlayer? {
         nil
     }
 
@@ -338,7 +344,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
 
         // when this is called, the engine has detected an interruption like a route change. Because this happens on things like bluetooth connect, and not just disconnect, we deal with it here.
         // The audio engine has shut down at this point, so we call pause to destroy all our current state and play to restore it all if we should still be playing
-        if shouldKeepPlaying.value, !PlaybackManager.shared.interruptionInProgress() {
+        if shouldKeepPlaying.value, !PlaybackManager.shared.isInterruptionInProgress {
             PlaybackManager.shared.pause(userInitiated: false)
             PlaybackManager.shared.play(userInitiated: false)
         } else if !shouldKeepPlaying.value {
@@ -348,14 +354,14 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
 
     // MARK: - Helper methods
 
-    private func startReadAndPlayThreads() {
+    private func startReadAndPlayThreads() throws {
         // just in case there are any running
         audioReadTask?.shutdown()
         audioPlayTask?.shutdown()
 
         guard let audioFile, let player, let playBufferManager else { return }
         let requiredStartTime = PlaybackManager.shared.requiredStartingPosition()
-        audioReadTask = AudioReadTask(trimSilence: effects.trimSilence, audioFile: audioFile, outputFormat: audioFile.processingFormat, bufferManager: playBufferManager, playPositionHint: requiredStartTime, frameCount: cachedFrameCount, useVoiceBoostN: { [weak self] in self?.useVoiceBoostN.value ?? false }, sampleRate: audioFileSampleRate)
+        audioReadTask = try AudioReadTask(trimSilence: effects.trimSilence, audioFile: audioFile, outputFormat: audioFile.processingFormat, bufferManager: playBufferManager, playPositionHint: requiredStartTime, frameCount: cachedFrameCount, useVoiceBoostN: { [weak self] in self?.useVoiceBoostN.value ?? false }, sampleRate: audioFileSampleRate)
         audioPlayTask = AudioPlayTask(player: player, bufferManager: playBufferManager)
 
         audioReadTask?.startup()

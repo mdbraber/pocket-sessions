@@ -41,8 +41,8 @@ extension AppDelegate {
             }
 
             if let fileExtension = UTType.pcasts.preferredFilenameExtension, type.conforms(to: UTType(filenameExtension: fileExtension)!) {
-                let alert = UIAlertController(title: "Import Podcasts and Settings", message: "Do you want to reset your podcasts and settings to this file?", preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "Import", style: .default) { _ in
+                let alert = UIAlertController(title: L10n.pcastsImportTitle, message: L10n.pcastsImportMessage, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: L10n.import, style: .destructive) { _ in
                     Task {
                         do {
                             let fileWrapper = try FileWrapper(url: url)
@@ -52,7 +52,7 @@ extension AppDelegate {
                         }
                     }
                 })
-                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                alert.addAction(UIAlertAction(title: L10n.cancel, style: .cancel))
                 rootViewController.present(alert, animated: true)
             }
 
@@ -479,9 +479,9 @@ extension AppDelegate {
             return true
         }
 
-        JLRoutes.global().addRoute("/upsell") { _ -> Bool in
+        JLRoutes.global().addRoute("/upsell") { parameters -> Bool in
             guard let viewController = SceneHelper.rootViewController() else { return false }
-            let source = PlusUpgradeViewSource(rawValue: ["source"] as? String ?? PlusUpgradeViewSource.deepLink.rawValue) ?? .unknown
+            let source = PlusUpgradeViewSource(routeParameters: parameters)
             NavigationManager.shared.navigateTo(NavigationManager.subscriptionRequiredPageKey, data: ["source": source, NavigationManager.subscriptionUpgradeVCKey: viewController])
             return true
         }
@@ -704,5 +704,11 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             NavigationManager.shared.miniPlayer?.openFullScreenPlayer()
         }
+    }
+}
+
+extension PlusUpgradeViewSource {
+    init(routeParameters parameters: [String: Any]) {
+        self = PlusUpgradeViewSource(rawValue: parameters["source"] as? String ?? PlusUpgradeViewSource.deepLink.rawValue) ?? .unknown
     }
 }

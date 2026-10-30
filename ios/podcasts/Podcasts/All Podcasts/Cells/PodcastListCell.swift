@@ -61,7 +61,7 @@ class PodcastListCell: ThemeableCollectionCell {
             unplayedHeight.constant = 22
 
             unplayedBadge.showsNumber = true
-            unplayedBadge.unplayedCount = podcast.cachedUnreadCount > 99 ? 99 : podcast.cachedUnreadCount
+            unplayedBadge.unplayedCount = podcast.cachedUnreadCount
             unplayedBadge.isHidden = podcast.cachedUnreadCount == 0
         } else if badgeType.showsDot {
             unplayedHeight.constant = 10

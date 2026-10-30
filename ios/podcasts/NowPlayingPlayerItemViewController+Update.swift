@@ -8,6 +8,7 @@ extension NowPlayingPlayerItemViewController {
     func addObservers() {
         addCustomObserver(Constants.Notifications.playbackProgress, selector: #selector(progressUpdated))
         addCustomObserver(Constants.Notifications.episodeDurationChanged, selector: #selector(progressUpdated))
+        addCustomObserver(Constants.Notifications.chapterSelectionChanged, selector: #selector(progressUpdated))
         addCustomObserver(Constants.Notifications.playbackStarted, selector: #selector(update(notification:)))
         addCustomObserver(Constants.Notifications.playbackPaused, selector: #selector(update(notification:)))
         addCustomObserver(Constants.Notifications.playbackTrackChanged, selector: #selector(playbackTrackChanged))
@@ -39,7 +40,7 @@ extension NowPlayingPlayerItemViewController {
     @objc private func videoPlaybackEngineSwitched() {
         // Video may have been detected at runtime (e.g. an HLS stream) or toggled via the shelf,
         // so refresh to reveal or hide the view accordingly.
-        if PlaybackManager.shared.shouldRenderVideo(), !GoogleCastManager.shared.connectedOrConnectingToDevice() {
+        if PlaybackManager.shared.shouldRenderVideo, !GoogleCastManager.shared.connectedOrConnectingToDevice() {
             floatingVideoView.player = PlaybackManager.shared.internalPlayerForVideoPlayback()
         }
         update(notification: nil)
@@ -48,14 +49,14 @@ extension NowPlayingPlayerItemViewController {
     @objc func update(notification: NSNotification?) {
         guard let playingEpisode = PlaybackManager.shared.currentEpisode else { return }
 
-        // Fork: `shouldRenderVideo()` asks whether this EPISODE has video to show, not whether
+        // Fork: `shouldRenderVideo` asks whether this EPISODE has video to show, not whether
         // there is a local player to show it with. While casting there isn't one
         // (`internalPlayerForVideoPlayback()` returns nil), so the video slot rendered as an empty
         // transparent rectangle with the artwork deliberately hidden behind it. Fall back to the
         // artwork instead: the cast button already says where the video went, and blank space
         // explains nothing. The googleCastStatusChanged observer already drives this method, so
         // the slot swaps back the moment casting ends.
-        if PlaybackManager.shared.shouldRenderVideo(), !GoogleCastManager.shared.connectedOrConnectingToDevice() {
+        if PlaybackManager.shared.shouldRenderVideo, !GoogleCastManager.shared.connectedOrConnectingToDevice() {
             // Fork: attach whenever the view is hidden OR visible-but-empty. It used to attach only
             // on the hidden → shown transition, so a view revealed before the player existed (the
             // player is created lazily, and the enclosure resolves through a redirect first) kept a
@@ -92,7 +93,7 @@ extension NowPlayingPlayerItemViewController {
         skipFwdBtn.skipAmount = skipFwdAmount
 
         updatePlayPauseButton(isPlaying: PlaybackManager.shared.isPlaying)
-        updateUpTo(upTo: PlaybackManager.shared.currentTime(), duration: PlaybackManager.shared.duration(), moveSlider: true)
+        updateUpTo(upTo: PlaybackManager.shared.currentTime, duration: PlaybackManager.shared.duration, moveSlider: true)
         reloadShelfActions()
         updateChaptersControls()
         updateChapterInfo()
@@ -120,7 +121,7 @@ extension NowPlayingPlayerItemViewController {
 
     private func updateColors() {
         let backgroundColor = PlayerColorHelper.playerBackgroundColor01()
-        view.backgroundColor = backgroundColor
+        view.backgroundColor = usesLargeScreenStyle ? .clear : backgroundColor
         playPauseBtn.playButtonColor = backgroundColor
 
         let buttonColor = ThemeColor.playerContrast01()
@@ -137,7 +138,7 @@ extension NowPlayingPlayerItemViewController {
         timeSlider.popupTextColor = ThemeColor.playerContrast01()
 
         #if !APPCLIP
-        chromecastBtn.activeTintColor = highlightColor
+        chromecastBtn.activeTintColor = activeShelfButtonTintColor
         #endif
     }
 
@@ -146,7 +147,7 @@ extension NowPlayingPlayerItemViewController {
     }
 
     @objc func updateChapterInfo() {
-        updateChapterInfoWithChapters(PlaybackManager.shared.currentChapters())
+        updateChapterInfoWithChapters(PlaybackManager.shared.currentChapters)
     }
 
     private func updateChapterInfoWithChapters(_ chapters: Chapters) {
@@ -197,7 +198,7 @@ extension NowPlayingPlayerItemViewController {
     }
 
     func updateChapterProgress() {
-        updateChapterProgress(for: PlaybackManager.shared.currentChapters().visibleChapter, playheadPosition: PlaybackManager.shared.currentTime())
+        updateChapterProgress(for: PlaybackManager.shared.currentChapters.visibleChapter, playheadPosition: PlaybackManager.shared.currentTime)
     }
 
     private func updateTimeLabels(upTo: TimeInterval, remaining: TimeInterval) {
@@ -206,7 +207,7 @@ extension NowPlayingPlayerItemViewController {
     }
 
     func updateUpTo(upTo: TimeInterval, duration: TimeInterval, moveSlider: Bool) {
-        let remaining = max(0, duration - upTo)
+        let remaining = max(0, duration - upTo - PlaybackManager.shared.deselectedChapterDuration(after: upTo))
         updateTimeLabels(upTo: upTo, remaining: remaining)
         updateChapterInfoWithChapters(PlaybackManager.shared.chaptersForTime(time: upTo))
 
@@ -321,7 +322,7 @@ extension NowPlayingPlayerItemViewController {
     @objc func progressUpdated() {
         if timeSlider.isScrubbing() || PlaybackManager.shared.isSeeking { return }
 
-        updateUpTo(upTo: PlaybackManager.shared.currentTime(), duration: PlaybackManager.shared.duration(), moveSlider: true)
+        updateUpTo(upTo: PlaybackManager.shared.currentTime, duration: PlaybackManager.shared.duration, moveSlider: true)
 
         if !chapterSkipFwdBtn.isHidden {
             updateChapterProgress()

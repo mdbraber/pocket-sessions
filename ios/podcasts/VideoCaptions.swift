@@ -260,7 +260,7 @@ final class VideoCaptions {
     /// The position on the transcript's timeline. For a generated transcript that's only known on
     /// content the fingerprint has matched, so nothing shows over dynamic ads.
     private func transcriptPosition() -> Double? {
-        let playbackTime = PlaybackManager.shared.currentTime()
+        let playbackTime = PlaybackManager.shared.currentTime
         guard transcriptIsGenerated else { return playbackTime }
         guard case .active = FingerprintTimingManager.shared.state else { return nil }
         return FingerprintTimingManager.shared.matchedReferenceTime(forPlaybackTime: playbackTime)

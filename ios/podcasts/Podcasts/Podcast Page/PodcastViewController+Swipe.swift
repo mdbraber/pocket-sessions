@@ -13,7 +13,7 @@ extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
               indexPath.section == PodcastViewController.allEpisodesSection,
               let episode = episodeAtIndexPath(indexPath) else { return nil }
 
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             // Session (lineup) rows keep the queue actions; Episodes rows speak the
             // shared triage vocabulary (Add to Session · Play Next · Play Last).
@@ -70,7 +70,7 @@ extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
     func tableView(_ tableView: UITableView, editActionsOptionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> SwipeOptions {
         var options = SwipeOptions()
 
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             options.expansionStyle = .selection
         case .right:

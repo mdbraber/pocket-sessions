@@ -19,7 +19,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
             guard !sessionListReorderMode,
                   let listIndex = sessionListIndex(forTableRow: indexPath.row),
                   let row = sessionListRows[safe: listIndex], !row.isUpNext, !row.isGroupHeading else { return nil }
-            switch orientation {
+            switch orientation.resolvedForLayoutDirection {
             case .right:
                 guard !row.isActive else { return nil }
                 let remove = SwipeAction(style: .destructive, title: nil) { [weak self] _, _ in
@@ -63,7 +63,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
             // Fork: the card is the lineup's pinned head — the session's current episode, or the
             // queue's own head in Up Next (which, mid-session, is NOT the player's current episode).
             guard isTopBlockCardRow(indexPath), let episode = lineupHeadEpisode else { return nil }
-            if orientation == .left {
+            if orientation.resolvedForLayoutDirection == .left {
                 // The card *is* the playing episode, so "move to top/bottom" is a no-op —
                 // only the two add actions make sense here.
                 let inLocalSession = displayedWorld == .session && browsedSession != nil
@@ -101,7 +101,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
             // these rows aren't in the lineup's order.
             if showingSessionBrowse {
                 let inThisSession = sessionBrowseMemberUuids.contains(episode.uuid)
-                switch orientation {
+                switch orientation.resolvedForLayoutDirection {
                 case .left:
                     return [addToSessionSwipeAction(for: episode, inLocalSession: inThisSession),
                             addToSwipeAction(for: episode, at: indexPath)].compactMap { $0 }
@@ -110,7 +110,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
                     return Array(episodeSwipeActions(for: episode).dropFirst(inThisSession ? 0 : 1))
                 }
             }
-            switch orientation {
+            switch orientation.resolvedForLayoutDirection {
             case .left:
                 // Same left swipe as every other row: Add to Session (only when this
                 // lineup isn't already a session's), Add to… (a picker for queue/playlist
@@ -126,7 +126,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
 
         guard tableData[indexPath.section] == .upNextSection else { return nil }
 
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             let moveToTopAction = SwipeAction(style: .default, title: nil) { [weak self] _, indexPath in
                 guard let self, let episode = self.filteredLineupTail[safe: indexPath.row] else { return }
@@ -195,7 +195,7 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
     func tableView(_ tableView: UITableView, editActionsOptionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> SwipeOptions {
         var options = SwipeOptions()
 
-        switch orientation {
+        switch orientation.resolvedForLayoutDirection {
         case .left:
             options.expansionStyle = .selection
         case .right:

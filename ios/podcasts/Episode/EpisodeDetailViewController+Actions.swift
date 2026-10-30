@@ -112,7 +112,8 @@ extension EpisodeDetailViewController {
         playPauseEpisode(isPlaying: isNowPlaying)
     }
 
-    func playPauseEpisode(isPlaying: Bool) {
+    func playPauseEpisode(isPlaying: Bool, from time: TimeInterval? = nil) {
+        let timestamp = time ?? timestamp
         if isPlaying {
             if let timestamp {
                 DataManager.shared.saveEpisode(playedUpTo: timestamp, episode: episode, updateSyncFlag: false)
@@ -215,8 +216,8 @@ extension EpisodeDetailViewController {
     func updateProgress() {
         var progress: CGFloat = 0
         if PlaybackManager.shared.isCurrentEpisode(uuid: episode.uuid) {
-            let currentTime = PlaybackManager.shared.currentTime()
-            let duration = PlaybackManager.shared.duration()
+            let currentTime = PlaybackManager.shared.currentTime
+            let duration = PlaybackManager.shared.duration
             if currentTime > 0, duration > 0 {
                 progress = min(1, CGFloat(currentTime / duration))
             }

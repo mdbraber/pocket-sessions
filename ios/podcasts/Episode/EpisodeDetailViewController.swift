@@ -102,7 +102,7 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
     @IBOutlet var buttonsStackView: UIStackView!
     @IBOutlet var downloadBtn: UIButton! {
         didSet {
-            downloadBtn.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote)
+            downloadBtn.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote, maxSizeCategory: .extraExtraExtraLarge)
             downloadBtn.titleLabel?.adjustsFontForContentSizeCategory = true
             downloadBtn.titleLabel?.numberOfLines = 3
             downloadBtn.imageView?.adjustsImageSizeForAccessibilityContentSizeCategory = true
@@ -111,7 +111,7 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
 
     @IBOutlet var addButton: UIButton! {
         didSet {
-            addButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote)
+            addButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote, maxSizeCategory: .extraExtraExtraLarge)
             addButton.titleLabel?.adjustsFontForContentSizeCategory = true
             addButton.titleLabel?.numberOfLines = 3
         }
@@ -121,7 +121,7 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
 
     @IBOutlet var playStatusButton: UIButton! {
         didSet {
-            playStatusButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote)
+            playStatusButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote, maxSizeCategory: .extraExtraExtraLarge)
             playStatusButton.titleLabel?.adjustsFontForContentSizeCategory = true
             playStatusButton.titleLabel?.numberOfLines = 3
             // Fork: long-pressing Mark as Played offers Mark as Unplayed for a started episode.
@@ -131,7 +131,7 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
 
     @IBOutlet var archiveButton: UIButton! {
         didSet {
-            archiveButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote)
+            archiveButton.titleLabel?.font = UIFont.font(ofSize: 13, weight: .regular, scalingWith: .footnote, maxSizeCategory: .extraExtraExtraLarge)
             archiveButton.titleLabel?.adjustsFontForContentSizeCategory = true
             archiveButton.titleLabel?.numberOfLines = 3
         }
@@ -287,7 +287,6 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
             self.didDismiss()
         }
 
-        modalPresentationCapturesStatusBarAppearance = true
         presentationController?.delegate = self
 
         // Hide the scroll title if the tabs are visible
@@ -375,10 +374,6 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
                 view.layoutIfNeeded()
             }
         }
-    }
-
-    override var preferredStatusBarStyle: UIStatusBarStyle {
-        .lightContent
     }
 
     // MARK: - Event Based Updates
@@ -638,7 +633,7 @@ class EpisodeDetailViewController: FakeNavViewController, UIDocumentInteractionC
         Analytics.track(.episodeDetailPodcastNameTapped, properties: ["source": viewSource])
 
         dismiss(animated: true) {
-            NavigationManager.shared.navigateTo(NavigationManager.podcastPageKey, data: [NavigationManager.podcastKey: podcast])
+            NavigationManager.shared.navigateTo(NavigationManager.podcastPageKey, data: [NavigationManager.podcastKey: podcast, NavigationManager.podcastSourceKey: PodcastScreenSource.episodeDetails])
         }
     }
 
@@ -799,7 +794,7 @@ private extension EpisodeDetailViewController {
 
         fakeNavView.addSubview(tabContainerView)
 
-        let trailingAnchor = tabContainerView.trailingAnchor.constraint(equalTo: fakeNavView.trailingAnchor)
+        let trailingAnchor = tabContainerView.trailingAnchor.constraint(equalTo: fakeNavView.safeAreaLayoutGuide.trailingAnchor)
         NSLayoutConstraint.activate([
             tabContainerView.leadingAnchor.constraint(equalTo: backBtn.trailingAnchor),
             trailingAnchor,
@@ -896,7 +891,7 @@ private extension EpisodeDetailViewController {
 
         tabContainerTrailingAnchor.isActive = false
 
-        let anchor = rightActionButtons.last?.leadingAnchor ?? fakeNavView.trailingAnchor
+        let anchor = rightActionButtons.last?.leadingAnchor ?? fakeNavView.safeAreaLayoutGuide.trailingAnchor
         let trailingAnchor = tabContainerView.trailingAnchor.constraint(equalTo: anchor)
 
         trailingAnchor.isActive = true

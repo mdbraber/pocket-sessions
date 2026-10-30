@@ -71,12 +71,25 @@ extension CarPlaySceneDelegate {
     }
 
     func createUpNextImageItem(episodes: [BaseEpisode], text: String = L10n.carplayUpNextQueue) -> CPListImageRowItem {
-        var images = [UIImage]()
-        for episode in episodes {
-            images.append(CarPlayImageHelper.image(for: episode, maxSize: CPListImageRowItem.maximumImageSize))
+        let item: CPListImageRowItem
+        if #available(iOS 26.0, *) {
+            let elements = episodes.map { episode in
+                CPListImageRowItemRowElement(
+                    image: CarPlayImageHelper.image(for: episode, maxSize: CPListImageRowItemRowElement.maximumImageSize),
+                    title: episode.displayableTitle(),
+                    subtitle: episode.subTitle()
+                )
+            }
+            item = CPListImageRowItem(text: text, elements: elements, allowsMultipleLines: false)
+        } else {
+            let images = episodes.map { CarPlayImageHelper.image(for: $0, maxSize: CPListImageRowItem.maximumImageSize) }
+            if #available(iOS 17.4, *) {
+                item = CPListImageRowItem(text: text, images: images, imageTitles: episodes.map { $0.displayableTitle() })
+            } else {
+                item = CPListImageRowItem(text: text, images: images)
+            }
         }
 
-        let item = CPListImageRowItem(text: text, images: images)
         item.listImageRowHandler = { [weak self] _, index, completion in
             guard let episode = episodes[safe: index] else { return }
 

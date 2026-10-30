@@ -1052,6 +1052,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         updateStickyChrome()
         // Nav buttons are level-dependent (back chevron vs Select/Clear) — keep them in step.
         updateNavBarButtons()
+        displayedUpNextCount = PlaybackManager.shared.queue.upNextCount()
         upNextTable.reloadData()
     }
 
@@ -1068,7 +1069,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         }
     }
 
-    @objc func upNextChanged() {
+    @objc func upNextChanged(_ notification: Notification? = nil) {
         if isMultiSelectEnabled {
             let upNextUuids = Set(DataManager.shared.allUpNextPlaylistEpisodes().map(\.episodeUuid))
             selectedPlayListEpisodes.removeAll { !upNextUuids.contains($0.episodeUuid) }

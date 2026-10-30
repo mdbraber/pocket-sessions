@@ -24,6 +24,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
 
     var tableData = [sections]()
 
+    var displayedUpNextCount = 0
+
     var themeOverride: Theme.ThemeType? = nil
 
     lazy var contentInseter = {
@@ -1475,7 +1477,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
 
         headerView.addSubview(remainingLabel)
         NSLayoutConstraint.activate([
-            remainingLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 20),
+            remainingLabel.leadingAnchor.constraint(equalTo: headerView.safeAreaLayoutGuide.leadingAnchor, constant: 20),
             remainingLabel.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor)
         ])
 
@@ -1484,7 +1486,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
             sortButton.translatesAutoresizingMaskIntoConstraints = false
             sortButton.setContentCompressionResistancePriority(.required, for: .horizontal)
             NSLayoutConstraint.activate([
-                sortButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -20),
+                sortButton.trailingAnchor.constraint(equalTo: headerView.safeAreaLayoutGuide.trailingAnchor, constant: -20),
                 sortButton.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor),
                 sortButton.widthAnchor.constraint(equalToConstant: 24),
                 sortButton.heightAnchor.constraint(equalToConstant: 24)
@@ -1492,7 +1494,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         }
 
         // When the sort button is shown, the shuffle button sits to its left.
-        let trailingButtonAnchor = FeatureFlag.upNextSort.enabled ? sortButton.leadingAnchor : headerView.trailingAnchor
+        let trailingButtonAnchor = FeatureFlag.upNextSort.enabled ? sortButton.leadingAnchor : headerView.safeAreaLayoutGuide.trailingAnchor
         let trailingButtonConstant: CGFloat = FeatureFlag.upNextSort.enabled ? -16 : -20
 
         headerView.addSubview(shuffleButton)
@@ -1597,6 +1599,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.upNextEpisodeAdded, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.upNextEpisodeRemoved, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateTimeRemainingLabel), name: Constants.Notifications.playbackProgress, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateTimeRemainingLabel), name: Constants.Notifications.chapterSelectionChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reorderingDidBegin), name: .tableViewReorderWillBegin, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reorderingDidEnd), name: .tableViewReorderDidEnd, object: nil)
@@ -1834,13 +1837,16 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         if !SubscriptionHelper.hasActiveSubscription() || !SyncManager.isUserLoggedIn() {
             shuffleButton.setImage(UIImage(named: "shuffle-plus"), for: .normal)
             shuffleButton.isSelected = false
+            shuffleButton.accessibilityHint = L10n.accessibilityPlusOnly
         } else {
             let unselected = UIImage(named: "shuffle")?.withTintColor(AppTheme.colorForStyle(.primaryIcon02, themeOverride: themeOverride), renderingMode: .alwaysOriginal)
             let selected = UIImage(named: "shuffle-enabled")?.withTintColor(AppTheme.colorForStyle(.primaryIcon01, themeOverride: themeOverride), renderingMode: .alwaysOriginal)
             shuffleButton.setImage(unselected, for: .normal)
             shuffleButton.setImage(selected, for: .selected)
+            shuffleButton.accessibilityHint = nil
             updateShuffleButtonState()
         }
+        shuffleButton.accessibilityLabel = L10n.upNextShuffleButton
         shuffleButton.imageView?.adjustsImageSizeForAccessibilityContentSizeCategory = true
         shuffleButton.imageView?.contentMode = .scaleAspectFit
         shuffleButton.imageView?.translatesAutoresizingMaskIntoConstraints = false
@@ -2327,13 +2333,13 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         let count = queue.upNextCount() + (headIsCurrent ? 1 : 0)
         let next: BaseEpisode? = headIsCurrent ? current : queue.episodeAt(index: 0)
         var totalDuration = queue.upNextTotalDuration(includePlayingEpisode: false)
-        if headIsCurrent, let current { totalDuration += max(0, current.duration - PlaybackManager.shared.currentTime()) }
+        if headIsCurrent, let current { totalDuration += max(0, current.duration - PlaybackManager.shared.currentTime) }
         // The backdrop fill tracks this card's head episode: the now-playing's LIVE progress while the
         // queue is active (or a shared session episode is playing), otherwise the queue head's saved
         // progress — so the Up Next top card still shows its fill while a session is the one sounding.
         let progress: Double
         if headIsCurrent, let current, current.duration > 0 {
-            progress = min(1, max(0, PlaybackManager.shared.currentTime() / current.duration))
+            progress = min(1, max(0, PlaybackManager.shared.currentTime / current.duration))
         } else if let next, next.duration > 0, next.playedUpTo > 0 {
             progress = min(1, max(0, next.playedUpTo / next.duration))
         } else {
@@ -2433,7 +2439,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     func queueCountsText(includeNowPlaying: Bool) -> String {
         var totalDuration = PlaybackManager.shared.queue.upNextTotalDuration(includePlayingEpisode: false)
         if includeNowPlaying, let episode = PlaybackManager.shared.currentEpisode {
-            totalDuration += episode.duration.seconds - PlaybackManager.shared.currentTime()
+            let currentTime = PlaybackManager.shared.currentTime
+            totalDuration += episode.duration.seconds - currentTime - PlaybackManager.shared.deselectedChapterDuration(after: currentTime)
         }
         let time = TimeFormatter.shared.multipleUnitFormattedShortTime(time: totalDuration)
         let count = PlaybackManager.shared.queue.upNextCount()
@@ -2477,6 +2484,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
 
     private func setQueueRightButtons(hasEpisodes: Bool, animated: Bool) {
         guard hasEpisodes else {
+            navigationItem.trailingItemGroups = []
             navigationItem.setRightBarButtonItems(nil, animated: animated)
             return
         }
@@ -2498,20 +2506,25 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     }
 
     @objc func clearQueueTapped() {
-        let queueCount = PlaybackManager.shared.queue.upNextCount()
-
-        let alert = UIAlertController(title: L10n.clearUpNext, message: L10n.clearUpNextMessage, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: L10n.cancel, style: .cancel))
-        alert.addAction(UIAlertAction(title: actionLabelText(queueCount), style: .destructive) { [weak self] _ in
+        let alert = Self.clearQueueAlert(queueCount: PlaybackManager.shared.queue.upNextCount()) { [weak self] in
             self?.performClearAll()
-        })
+        }
         present(alert, animated: true)
 
         selectedPlayListEpisodes.removeAll()
         isMultiSelectEnabled = false
     }
 
-    private func actionLabelText(_ queueCount: Int) -> String {
+    static func clearQueueAlert(queueCount: Int, onClear: @escaping () -> Void) -> UIAlertController {
+        let alert = UIAlertController(title: L10n.clearUpNext, message: L10n.clearUpNextMessage, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.cancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: actionLabelText(queueCount), style: .destructive) { _ in
+            onClear()
+        })
+        return alert
+    }
+
+    private static func actionLabelText(_ queueCount: Int) -> String {
         if queueCount == 1 {
             return L10n.queueClearEpisodeQueueSingular
         }
@@ -2646,6 +2659,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
             return
         }
 
+        // The queue's Select + ⋯ live in an item group, which setting the right items doesn't clear.
+        navigationItem.trailingItemGroups = []
         navigationItem.setRightBarButtonItems(rightButton.map { [$0] }, animated: animated)
         navigationItem.setLeftBarButton(leftButton, animated: animated)
     }

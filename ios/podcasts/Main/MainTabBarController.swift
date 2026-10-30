@@ -73,34 +73,13 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         })
     }
 
-    private let errorBanner: UIView = {
-        let view = UIView()
-        view.backgroundColor = LiquidGlass.isEnabled ? UIColor.clear : ThemeColor.primaryUi03()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.isHidden = true
-        view.alpha = 0
-        return view
-    }()
+    private var miniPlayerBottomConstraint: NSLayoutConstraint?
+    private var isMiniPlayerAnchoredToTabBar = false
 
-    private var errorBottomSpacing: NSLayoutConstraint?
+    private var isShowingErrorToast = false
     private var dismissErrorWorkItem: DispatchWorkItem?
 
-    private let errorLabel: UILabel = {
-        let label = UILabel()
-        label.textColor = AppTheme.mainTextColor()
-        label.font = .font(ofSize: 14, weight: .medium, scalingWith: .largeTitle)
-        label.textAlignment = .center
-        label.numberOfLines = 1
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.adjustsFontForContentSizeCategory = false
-        label.adjustsFontSizeToFitWidth = true
-        label.minimumScaleFactor = 0.5
-        return label
-    }()
-
     // MARK: - State
-
-    private let errorBannerHeight: CGFloat = LiquidGlass.isEnabled ? 60 : 48
 
     /// Fork: coalesces the bursty inbox-badge notifications into one recount.
     private let inboxBadgeDebounce = Debounce(delay: 0.3)
@@ -112,11 +91,8 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
             if let scene = controller.view.window?.windowScene {
                 Theme.systemIsDark = (scene.traitCollection.userInterfaceStyle == .dark)
             }
-            controller.fixTarBarTraitCollectionOnIpadForiOS18()
             controller.fireSystemThemeMayHaveChanged()
         }
-
-        fixTarBarTraitCollectionOnIpadForiOS18()
 
         // Fork tab bar: the global Inbox leads; Discover is parked under Profile.
         pcTabs = [.inbox, .podcasts, .filter, .upNext, .profile]
@@ -195,7 +171,6 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         addBookmarkCreatedToastHandler()
         addBookmarkEnrichmentHandler()
         if FeatureFlag.displayErrorsOnPlayer.enabled {
-            setupErrorBanner()
             setupErrorObservers()
         }
     }
@@ -297,24 +272,8 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         Settings.shouldShowInitialOnboardingFlow = false
     }
 
-    private func fixTarBarTraitCollectionOnIpadForiOS18() {
-        if #available(iOS 18.0, *),
-           UIDevice.current.userInterfaceIdiom == .pad {
-            traitOverrides.horizontalSizeClass = .compact
-            if let rootHorizontalSizeClass = view.window?.traitCollection.horizontalSizeClass {
-                tabBar.traitOverrides.horizontalSizeClass = rootHorizontalSizeClass
-                if let viewControllers {
-                    for vc in viewControllers {
-                        vc.traitOverrides.horizontalSizeClass = rootHorizontalSizeClass
-                    }
-                }
-            }
-        }
-    }
-
     @objc func themeDidChange() {
         updateTabBarColor()
-        updateErrorColor()
         setNeedsStatusBarAppearanceUpdate()
         refreshUpNextTabBadge()
     }
@@ -324,20 +283,23 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         NavigationManager.shared.miniPlayer = miniPlayer
 
         if LiquidGlass.isEnabled, #available(iOS 26.0, *) {
-            addChild(miniPlayer)
-            miniPlayer.didMove(toParent: self)
+            miniPlayer.hostTabBarController = self
             // Load the view so XIB outlets and observers are wired up before
             // it's installed as a tab accessory contentView.
             miniPlayer.loadViewIfNeeded()
         } else {
             miniPlayer.view.translatesAutoresizingMaskIntoConstraints = false
-            view.insertSubview(miniPlayer.view, belowSubview: tabBar)
+            if tabBar.superview === view {
+                view.insertSubview(miniPlayer.view, belowSubview: tabBar)
+            } else {
+                view.addSubview(miniPlayer.view)
+            }
 
             NSLayoutConstraint.activate([
                 miniPlayer.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                miniPlayer.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                miniPlayer.view.bottomAnchor.constraint(equalTo: tabBar.topAnchor)
+                miniPlayer.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
             ])
+            anchorMiniPlayerToBottom()
 
             miniPlayer.changeHeightTo(miniPlayer.desiredHeight())
         }
@@ -357,6 +319,24 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
                 }
             }
         }
+    }
+
+    /// On iOS 18 the tab bar floats at the top on regular width and isn't part of this view's
+    /// hierarchy, so the mini player sits on the bottom safe area instead of on top of the tab bar.
+    private func anchorMiniPlayerToBottom() {
+        guard let miniPlayerView = NavigationManager.shared.miniPlayer?.view, miniPlayerView.superview === view else { return }
+        let anchorsToTabBar = tabBar.isDescendant(of: view)
+        guard miniPlayerBottomConstraint == nil || anchorsToTabBar != isMiniPlayerAnchoredToTabBar else { return }
+        miniPlayerBottomConstraint?.isActive = false
+        let bottomAnchor = anchorsToTabBar ? tabBar.topAnchor : view.safeAreaLayoutGuide.bottomAnchor
+        miniPlayerBottomConstraint = miniPlayerView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        miniPlayerBottomConstraint?.isActive = true
+        isMiniPlayerAnchoredToTabBar = anchorsToTabBar
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        anchorMiniPlayerToBottom()
     }
 
     // MARK: - UITabBarDelegate
@@ -438,7 +418,7 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         podcastListController.showSuggestedFolders()
     }
 
-    func navigateToPodcast(_ podcast: Podcast) {
+    func navigateToPodcast(_ podcast: Podcast, source: PodcastScreenSource) {
         appDelegate()?.miniPlayer()?.closeUpNextAndFullPlayer(completion: { [weak self] in
 
             guard let strongSelf = self else { return }
@@ -453,12 +433,13 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
                 }
 
                 let podcastController = PodcastViewController(podcast: podcast)
+                podcastController.screenSource = source
                 navController.pushViewController(podcastController, animated: true)
             }
         })
     }
 
-    func navigateToPodcastInfo(_ podcastInfo: PodcastInfo) {
+    func navigateToPodcastInfo(_ podcastInfo: PodcastInfo, source: PodcastScreenSource) {
         appDelegate()?.miniPlayer()?.closeUpNextAndFullPlayer(completion: { [weak self] in
             guard let navController = self?.selectedViewController as? UINavigationController else {
                 return
@@ -466,13 +447,15 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
 
             navController.popToRootViewController(animated: false)
             let podcastController = PodcastViewController(podcastInfo: podcastInfo, existingImage: nil)
+            podcastController.screenSource = source
             navController.pushViewController(podcastController, animated: true)
         })
     }
 
-    func navigateTo(podcast searchResult: PodcastFolderSearchResult) {
+    func navigateTo(podcast searchResult: PodcastFolderSearchResult, source: PodcastScreenSource) {
         if let navController = selectedViewController as? UINavigationController {
             let podcastController = PodcastViewController(podcastInfo: PodcastInfo(from: searchResult), existingImage: nil)
+            podcastController.screenSource = source
             navController.pushViewController(podcastController, animated: true)
         }
     }
@@ -533,6 +516,17 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         }
     }
 
+    func navigateToDiscoverNetworks(_ animated: Bool) {
+        switchToTab(.discover)
+        if let index = pcTabs.firstIndex(of: .discover),
+           let navController = viewControllers?[safe: index] as? UINavigationController {
+            navController.popToRootViewController(animated: false)
+            if let discoverController = navController.topViewController as? DiscoverCollectionViewController {
+                discoverController.navigateToNetworks()
+            }
+        }
+    }
+
     func navigateToUpNext(_ animated: Bool) {
         switchToTab(.upNext)
     }
@@ -547,16 +541,20 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
     }
 
     func navigateToProfile(row: ProfileViewController.TableRow? = nil, animated: Bool) {
-        switchToTab(.profile)
-        guard let navController = selectedViewController as? UINavigationController else {
-            return
+        guard let miniPlayer = NavigationManager.shared.miniPlayer, miniPlayer.playerOpenState != .animating else { return }
+
+        miniPlayer.closeFullScreenPlayer { [weak self] in
+            guard let self, switchToTab(.profile),
+                  let navController = selectedViewController as? UINavigationController else {
+                return
+            }
+            navController.popToRootViewController(animated: animated && row == nil)
+            guard let profileViewController = navController.topViewController as? ProfileViewController,
+                let row else {
+                return
+            }
+            profileViewController.navigateToRow(row)
         }
-        navController.popToRootViewController(animated: animated)
-        guard let profileViewController = navController.topViewController as? ProfileViewController,
-            let row else {
-            return
-        }
-        profileViewController.navigateToRow(row)
     }
 
     func navigateToFilter(_ filter: EpisodeFilter?, animated: Bool) {
@@ -636,7 +634,7 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         // If we're already presenting a view, then present from that view if possible
         let presentingController = presentedViewController ?? view.window?.rootViewController
 
-        let controller = OnboardingFlow.shared.begin(flow: flow, source: source, context: context)
+        let controller = OnboardingFlow.shared.begin(flow: flow, source: source, context: context, traitCollection: traitCollection)
         presentingController?.present(controller, animated: true, completion: nil)
     }
 
@@ -821,11 +819,11 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
         presentedViewController?.dismiss(animated: true, completion: completion)
     }
 
-    func showOnboardingFlow(flow: OnboardingFlow.Flow?) {
+    func showOnboardingFlow(flow: OnboardingFlow.Flow?, source: PlusUpgradeViewSource?) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
 
-            let controller = OnboardingFlow.shared.begin(flow: flow ?? .initialOnboarding, source: .onboarding)
+            let controller = OnboardingFlow.shared.begin(flow: flow ?? .initialOnboarding, source: source ?? .onboarding, traitCollection: self.traitCollection)
             guard let presentedViewController = self.presentedViewController else {
                 self.present(controller, animated: true)
                 return
@@ -1220,34 +1218,6 @@ extension MainTabBarController {
 
 extension MainTabBarController {
 
-    private func setupErrorBanner() {
-        view.addSubview(errorBanner)
-        errorBanner.addSubview(errorLabel)
-
-        let bottomSpacing = errorBanner.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        bottomSpacing.priority = .defaultLow
-        self.errorBottomSpacing = bottomSpacing
-
-        errorBanner.isUserInteractionEnabled = true
-        let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(errorTapped))
-        errorBanner.addGestureRecognizer(tapRecognizer)
-
-        NSLayoutConstraint.activate([
-            // Pin banner to the very bottom of the view (below tab bar)
-            errorBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            errorBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomSpacing,
-            errorBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-
-            // Error label
-            errorLabel.leadingAnchor.constraint(greaterThanOrEqualTo: errorBanner.leadingAnchor, constant: 16),
-            errorLabel.trailingAnchor.constraint(lessThanOrEqualTo: errorBanner.trailingAnchor, constant: -16),
-            errorLabel.centerXAnchor.constraint(equalTo: errorBanner.centerXAnchor),
-            errorLabel.topAnchor.constraint(equalTo: errorBanner.topAnchor, constant: 0),
-            errorLabel.bottomAnchor.constraint(equalTo: errorBanner.bottomAnchor, constant: 0),
-        ])
-    }
-
     private func setupErrorObservers() {
         let errorRelevantNotifications = Set([Constants.Notifications.playbackFailed, Constants.Notifications.playbackStarted, Constants.Notifications.playbackPaused])
 
@@ -1263,76 +1233,63 @@ extension MainTabBarController {
                 self?.hideError()
                 return
             }
-            if self?.errorBanner.isHidden == true {
+            if self?.isShowingErrorToast == false {
                 self?.showError(error, autoDismissAfter: 5)
             }
         }
     }
 
-    private func showError(_ error: PlaybackManager.PlaybackError, autoDismissAfter seconds: TimeInterval? = nil) {
-        if !(presentedViewController is PlayerContainerViewController) {
-            // do not track this if the full screen player is visible
-            AnalyticsPlaybackHelper.shared.playbackErrorShown(playerSource: .miniPlayer)
-        }
-        errorLabel.attributedText = error.shortUserAttributedMessage(mainColor: AppTheme.mainTextColor(), interactiveColor: ThemeColor.primaryInteractive01())
-        errorBanner.isUserInteractionEnabled = error.userAction != nil
-        errorBanner.layoutIfNeeded()
-        errorBanner.isHidden = false
-        errorBottomSpacing?.priority = .required
-        UIView.animate(withDuration: 0.3,
-                       delay: 0,
-                       options: .curveEaseInOut) { [weak self] in
-            guard let self else { return }
-            self.errorBanner.alpha = 1
-            let baseBottom = view.safeAreaInsets.bottom - additionalSafeAreaInsets.bottom
-            // Push child content up so it doesn't hide behind the shifted tab bar
-            self.additionalSafeAreaInsets = UIEdgeInsets(
-                top: 0, left: 0, bottom: self.errorBannerHeight - baseBottom, right: 0
-            )
-            self.view.layoutIfNeeded()
-        }
+    private func showError(_ error: PlaybackManager.PlaybackError, autoDismissAfter seconds: TimeInterval) {
+        // the full screen player shows the error itself
+        guard !(presentedViewController is PlayerContainerViewController) else { return }
+        AnalyticsPlaybackHelper.shared.playbackErrorShown(playerSource: .miniPlayer)
 
+        var actions: [Toast.Action]?
+        if let url = error.userAction {
+            actions = [Toast.Action(title: String(L10n.learnMore).sentenceCased) { [weak self] in
+                self?.openErrorHelp(url)
+            }]
+        }
+        Toast.show(error.shortUserMessage, actions: actions, dismissAfter: .interval(seconds), bottomInset: toastBottomInset)
+
+        isShowingErrorToast = true
         dismissErrorWorkItem?.cancel()
-        if let seconds {
-            let item = DispatchWorkItem { [weak self] in self?.hideError() }
-            dismissErrorWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
-        }
+        let item = DispatchWorkItem { [weak self] in self?.isShowingErrorToast = false }
+        dismissErrorWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
-    @objc private func hideError() {
-        errorBottomSpacing?.priority = .defaultLow
-        UIView.animate(withDuration: 0.3,
-                       delay: 0,
-                       options: .curveEaseInOut) { [weak self] in
-            guard let self else { return }
-            self.errorBanner.alpha = 0
-
-            // Reset content insets
-            self.additionalSafeAreaInsets = .zero
-            self.view.layoutIfNeeded()
-        } completion: { [weak self] _ in
-            self?.errorBanner.isHidden = true
+    /// The distance from the bottom of the window to the top of the tab bar or the mini player, whichever is higher.
+    private var toastBottomInset: CGFloat {
+        guard let window = view.window else { return 0 }
+        var top = window.bounds.height - window.safeAreaInsets.bottom
+        let tabBarTop = tabBar.convert(tabBar.bounds, to: nil).minY
+        if tabBarTop > window.bounds.midY {
+            top = min(top, tabBarTop)
         }
+        if let miniPlayerView = NavigationManager.shared.miniPlayer?.view, miniPlayerView.window != nil, !miniPlayerView.isHidden {
+            let frame = miniPlayerView.convert(miniPlayerView.bounds, to: nil)
+            if frame.height > 0 {
+                top = min(top, frame.minY)
+            }
+        }
+        return max(0, window.bounds.height - top)
     }
 
-    @objc private func errorTapped() {
-        guard let error = PlaybackManager.shared.activeError,
-              let url = error.userAction
-        else {
-            return
-        }
+    private func hideError() {
+        guard isShowingErrorToast else { return }
+        isShowingErrorToast = false
+        dismissErrorWorkItem?.cancel()
+        Toast.dismiss()
+    }
+
+    private func openErrorHelp(_ url: URL) {
         AnalyticsPlaybackHelper.shared.playbackErrorTapped(playerSource: .miniPlayer)
         #if !APPCLIP
         let safariViewController = SFSafariViewController(with: url)
         safariViewController.modalPresentationStyle = .formSheet
         self.present(safariViewController, animated: true, completion: nil)
         #endif
-    }
-
-    private func updateErrorColor() {
-        errorBanner.backgroundColor = LiquidGlass.isEnabled ? UIColor.clear : AppTheme.tabBarBackgroundColor
-        errorLabel.textColor = AppTheme.mainTextColor()
     }
 }
 

@@ -46,8 +46,6 @@ extension PlaylistDetailViewController {
         // when it changes, and clear the search term on "Reset all filters".
         addCustomObserver(FilterPresetStore.changed, selector: #selector(presetStoreChanged))
         addCustomObserver(FilterPresets.resetAll, selector: #selector(filtersWereReset))
-        addCustomObserver(UIResponder.keyboardWillShowNotification, selector: #selector(keyboardWillShow(_:)))
-        addCustomObserver(UIResponder.keyboardWillHideNotification, selector: #selector(keyboardWillHide(_:)))
         // The pill appears/disappears without changing the table's bounds — force a layout pass so
         // the bottom clearance recomputes and the last row clears the pill.
         addCustomObserver(Constants.Notifications.miniPlayerDidAppear, selector: #selector(miniPlayerVisibilityChanged))
@@ -62,23 +60,5 @@ extension PlaylistDetailViewController {
         guard viewModel.playlist.isAffected(by: .downloadStatus) else { return }
 
         reloader.request(.episodes)
-    }
-
-    @objc func keyboardWillShow(_ notification: Notification) {
-        adjustTextViewForKeyboard(notification: notification, show: true)
-    }
-
-    @objc func keyboardWillHide(_ notification: Notification) {
-        adjustTextViewForKeyboard(notification: notification, show: false)
-    }
-
-    private func adjustTextViewForKeyboard(notification: Notification, show: Bool) {
-        guard let userInfo = notification.userInfo,
-              let keyboardFrame = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
-            return
-        }
-
-        let keyboardHeight = keyboardFrame.height
-        keyBoardHeight = (show ? keyboardHeight - (view.distanceFromBottom() ?? 0) : 0)
     }
 }

@@ -610,7 +610,7 @@ class WatchManager: NSObject, WCSessionDelegate {
         let upNextCount = upNextInfo.count
 
         applicationDict[WatchConstants.Keys.filters] = serializePlaylists()
-        applicationDict[WatchConstants.Keys.nowPlayingInfo] = serializeNowPlaying()
+        applicationDict[WatchConstants.Keys.nowPlayingInfo] = DispatchQueue.main.sync { serializeNowPlaying() }
         applicationDict[WatchConstants.Keys.upNextInfo] = upNextInfo
         applicationDict[WatchConstants.Keys.autoArchivePlayedAfter] = Settings.autoArchivePlayedAfter()
         applicationDict[WatchConstants.Keys.autoArchiveStarredEpisodes] = Settings.archiveStarredEpisodes()
@@ -689,11 +689,11 @@ class WatchManager: NSObject, WCSessionDelegate {
 
             let hasChapters = playbackManager.chapterCount() > 0
             nowPlayingInfo[WatchConstants.Keys.nowPlayingHasChapters] = hasChapters
-            let chapterTitle = playbackManager.currentChapters().title
+            let chapterTitle = playbackManager.currentChapters.title
             nowPlayingInfo[WatchConstants.Keys.nowPlayingChapterTitle] = chapterTitle
 
-            let duration = playbackManager.duration()
-            let currentTime = playbackManager.currentTime()
+            let duration = playbackManager.duration
+            let currentTime = playbackManager.currentTime
             nowPlayingInfo[WatchConstants.Keys.nowPlayingCurrentTime] = currentTime
             nowPlayingInfo[WatchConstants.Keys.nowPlayingPlayedUpToModified] = playingEpisode.playedUpToModified
             nowPlayingInfo[WatchConstants.Keys.nowPlayingDuration] = duration > 0 ? duration : 0

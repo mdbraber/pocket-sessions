@@ -64,12 +64,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
     @MainActor
     private lazy var episodeArtwork = EpisodeArtwork()
 
-    private var peakLimiter: AudioUnit?
-    private var highPassFilter: AudioUnit?
-    private var sampleCount: Float64 = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier
-    private var voiceBoostNState: OpaquePointer?
-    private var cachedSampleRate: Double = 0
 
 #endif
 
@@ -212,15 +207,15 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         }
     }
 
-    func isReadyToPlay() -> Bool {
+    var isReadyToPlay: Bool {
         player != nil
     }
 
-    func playing() -> Bool {
+    var isPlaying: Bool {
         (player?.rate ?? 0) != 0
     }
 
-    func buffering() -> Bool {
+    var isBuffering: Bool {
         guard let player else { return false }
 
         if let item = player.currentItem {
@@ -230,10 +225,10 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         return true
     }
 
-    func futureBufferAvailable() -> TimeInterval {
+    var futureBufferAvailable: TimeInterval {
         guard let loadedTimeRanges = player?.currentItem?.loadedTimeRanges else { return 0 }
 
-        let upTo = currentTime()
+        let upTo = currentTime
         for range in loadedTimeRanges {
             let rangeBuferred = range.timeRangeValue
             if (CMTimeGetSeconds(rangeBuferred.start) + CMTimeGetSeconds(rangeBuferred.duration)) > upTo {
@@ -262,7 +257,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         player?.pause()
     }
 
-    func playbackRate() -> Double {
+    var playbackRate: Double {
         if let rate = player?.rate, rate > 0 {
             return Double(rate)
         }
@@ -273,7 +268,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
     func setPlaybackRate(_ rate: Double) {
         requiredPlaybackRate = rate
 
-        if playing() {
+        if isPlaying {
             performSetPlaybackRate()
         }
     }
@@ -286,7 +281,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
 
         player?.seek(to: timeToSeekTo, toleranceBefore: tolerance, toleranceAfter: tolerance, completionHandler: { finished in
             if finished {
-                if !self.playing(), self.shouldKeepPlaying {
+                if !self.isPlaying, self.shouldKeepPlaying {
                     self.play(completion: nil)
                 }
                 completion?()
@@ -294,7 +289,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         })
     }
 
-    func currentTime() -> TimeInterval {
+    var currentTime: TimeInterval {
         if let time = player?.currentTime() {
             return CMTimeGetSeconds(time)
         }
@@ -302,7 +297,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         return 0
     }
 
-    func duration() -> TimeInterval {
+    var duration: TimeInterval {
         guard let duration = player?.currentItem?.duration, !duration.isIndefinite else {
             return -1
         }
@@ -312,7 +307,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
 
     func endPlayback(permanent: Bool) {
         shouldKeepPlaying = false
-        if playing() {
+        if isPlaying {
             player?.pause()
         }
         cleanupPlayer()
@@ -334,11 +329,11 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         volumeBoostEnabled = effects.volumeBoost
     }
 
-    func supportsGoogleCast() -> Bool {
+    var supportsGoogleCast: Bool {
         false
     }
 
-    func shouldBePlaying() -> Bool {
+    var shouldBePlaying: Bool {
         shouldKeepPlaying
     }
 
@@ -352,7 +347,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         // we don't need to do anything here, iOS handles this
     }
 
-    func internalPlayerForVideoPlayback() -> AVPlayer? {
+    var internalPlayerForVideoPlayback: AVPlayer? {
         player
     }
 
@@ -438,13 +433,44 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
     private class AudioProcessingTapProxy {
         weak var input: DefaultPlayer?
 
+        var peakLimiter: AudioUnit?
+        var highPassFilter: AudioUnit?
+        var sampleCount: Float64 = 0
+        var voiceBoostNState: OpaquePointer?
+        var cachedSampleRate: Double = 0
+
         init(input: DefaultPlayer) {
             self.input = input
         }
 
         deinit {
+            disposeResources()
             FileLog.shared.console("[AudioProcessingTapProxy] Deinit proxy")
         }
+
+        func disposeResources() {
+            if let voiceBoostNState {
+                VBN_Destroy(voiceBoostNState)
+                self.voiceBoostNState = nil
+                FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN state destroyed")
+            }
+
+            if let peakLimiter {
+                AudioUnitUninitialize(peakLimiter)
+                AudioComponentInstanceDispose(peakLimiter)
+                self.peakLimiter = nil
+            }
+
+            if let highPassFilter {
+                AudioUnitUninitialize(highPassFilter)
+                AudioComponentInstanceDispose(highPassFilter)
+                self.highPassFilter = nil
+            }
+        }
+    }
+
+    private static func tapProxy(for tap: MTAudioProcessingTap) -> AudioProcessingTapProxy {
+        Unmanaged<AudioProcessingTapProxy>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
     }
 
     private static func unretainedDefaultPlayer(for tap: MTAudioProcessingTap) -> DefaultPlayer? {
@@ -502,10 +528,6 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
                 return
             }
 
-            referenceToSelf.peakLimiter = nil
-            referenceToSelf.highPassFilter = nil
-            referenceToSelf.sampleCount = 0
-            referenceToSelf.voiceBoostNState = nil
             referenceToSelf.currentAudioLevel = 0
         }
 
@@ -515,7 +537,8 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         }
 
         let tapPrepare: MTAudioProcessingTapPrepareCallback = { tap, maxFrames, processingFormat in
-            guard let referenceToSelf = DefaultPlayer.unretainedDefaultPlayer(for: tap) else {
+            let proxy = DefaultPlayer.tapProxy(for: tap)
+            guard let referenceToSelf = proxy.input else {
                 return
             }
 
@@ -523,50 +546,31 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
                 referenceToSelf.handlePlaybackError("Setup high pass filter failed")
                 return
             }
-            referenceToSelf.highPassFilter = filter
+            proxy.highPassFilter = filter
 
             guard let limiter = referenceToSelf.createPeakLimiter(maxFrames: maxFrames, processingFormat: processingFormat.pointee, tap: tap) else {
                 referenceToSelf.handlePlaybackError("Setup peak limiter failed")
                 return
             }
-            referenceToSelf.peakLimiter = limiter
+            proxy.peakLimiter = limiter
 
             // Store sample rate for dynamic VoiceBoostN creation
-            referenceToSelf.cachedSampleRate = Double(processingFormat.pointee.mSampleRate)
+            proxy.cachedSampleRate = Double(processingFormat.pointee.mSampleRate)
         }
 
         let tapUnprepare: MTAudioProcessingTapUnprepareCallback = { tap in
-            guard let referenceToSelf = DefaultPlayer.unretainedDefaultPlayer(for: tap) else {
-                return
-            }
-
-            if let vbnState = referenceToSelf.voiceBoostNState {
-                VBN_Destroy(vbnState)
-                referenceToSelf.voiceBoostNState = nil
-                FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN state destroyed")
-            }
-
-            if let peakLimiter = referenceToSelf.peakLimiter {
-                AudioUnitUninitialize(peakLimiter)
-                AudioComponentInstanceDispose(peakLimiter)
-                referenceToSelf.peakLimiter = nil
-            }
-
-            if let highPassFilter = referenceToSelf.highPassFilter {
-                AudioUnitUninitialize(highPassFilter)
-                AudioComponentInstanceDispose(highPassFilter)
-                referenceToSelf.highPassFilter = nil
-            }
+            DefaultPlayer.tapProxy(for: tap).disposeResources()
         }
 
         let tapProcess: MTAudioProcessingTapProcessCallback = { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
-            guard let referenceToSelf = DefaultPlayer.unretainedDefaultPlayer(for: tap) else {
+            let proxy = DefaultPlayer.tapProxy(for: tap)
+            guard let referenceToSelf = proxy.input else {
                 return
             }
 
-            let currentSampleCount = referenceToSelf.sampleCount
-            referenceToSelf.sampleCount += Float64(numberFrames)
-            guard referenceToSelf.volumeBoostEnabled, let highPassFilter = referenceToSelf.highPassFilter, referenceToSelf.peakLimiter != nil else {
+            let currentSampleCount = proxy.sampleCount
+            proxy.sampleCount += Float64(numberFrames)
+            guard referenceToSelf.volumeBoostEnabled, let highPassFilter = proxy.highPassFilter, proxy.peakLimiter != nil else {
                 // no effects enabled, so just play normally
                 guard MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut) == noErr else {
                     referenceToSelf.handlePlaybackError("MTAudioProcessingTapGetSourceAudio failed")
@@ -581,21 +585,21 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
             let shouldUseVoiceBoostN = Settings.isVoiceBoostNEnabled
 
             // Handle dynamic state creation/destruction
-            if shouldUseVoiceBoostN && referenceToSelf.voiceBoostNState == nil {
-                let isInitial = referenceToSelf.sampleCount == Float64(numberFrames) // First buffer
-                referenceToSelf.voiceBoostNState = VBN_Create(referenceToSelf.cachedSampleRate)
+            if shouldUseVoiceBoostN && proxy.voiceBoostNState == nil {
+                let isInitial = proxy.sampleCount == Float64(numberFrames) // First buffer
+                proxy.voiceBoostNState = VBN_Create(proxy.cachedSampleRate)
                 if isInitial {
-                    FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN enabled - created state at \(referenceToSelf.cachedSampleRate) Hz")
+                    FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN enabled - created state at \(proxy.cachedSampleRate) Hz")
                 } else {
-                    FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN enabled mid-playback - created state at \(referenceToSelf.cachedSampleRate) Hz")
+                    FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN enabled mid-playback - created state at \(proxy.cachedSampleRate) Hz")
                 }
-            } else if !shouldUseVoiceBoostN && referenceToSelf.voiceBoostNState != nil {
-                VBN_Destroy(referenceToSelf.voiceBoostNState)
-                referenceToSelf.voiceBoostNState = nil
+            } else if !shouldUseVoiceBoostN && proxy.voiceBoostNState != nil {
+                VBN_Destroy(proxy.voiceBoostNState)
+                proxy.voiceBoostNState = nil
                 FileLog.shared.addMessage("[DefaultPlayer] VoiceBoostN disabled mid-playback - switching to previous voice boost")
             }
 
-            if let vbnState = referenceToSelf.voiceBoostNState {
+            if let vbnState = proxy.voiceBoostNState {
                 // Use VoiceBoostN processing
                 guard MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut) == noErr else {
                     referenceToSelf.handlePlaybackError("MTAudioProcessingTapGetSourceAudio failed")
@@ -682,7 +686,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
             guard AudioUnitSetProperty(createdUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.stride)) == noErr else { return nil }
 
             // Set audio unit render callback
-            let inputProcRefCon = Unmanaged<AudioProcessingTapProxy>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
+            let inputProcRefCon = Unmanaged.passUnretained(tap)
             var renderCallback = AURenderCallbackStruct(inputProc: referenceToSelf.peakLimiterRenderCallback, inputProcRefCon: inputProcRefCon.toOpaque())
 
             guard AudioUnitSetProperty(createdUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &renderCallback, UInt32(MemoryLayout<AURenderCallbackStruct>.stride)) == noErr else { return nil }
@@ -705,15 +709,12 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
         }
 
         let peakLimiterRenderCallback: AURenderCallback = { inRefCon, _, _, _, inNumberFrames, ioData -> OSStatus in
-            guard
-                let referenceToSelf = DefaultPlayer.unretainedDefaultPlayer(for: inRefCon),
-                let tap = referenceToSelf.audioMix?.inputParameters.first?.audioTapProcessor,
-                let ioData
-            else {
+            guard let ioData else {
                 return -1
             }
 
             // The peak limiter is at the end of the chain so just grab the processed audio
+            let tap = Unmanaged<MTAudioProcessingTap>.fromOpaque(inRefCon).takeUnretainedValue()
             return MTAudioProcessingTapGetSourceAudio(tap, CMItemCount(inNumberFrames), ioData, nil, nil, nil)
         }
 
@@ -761,8 +762,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
 
         let highPassFilterRenderCallback: AURenderCallback = { inRefCon, _, inTimeStamp, _, inNumberFrames, ioData -> OSStatus in
             guard
-                let referenceToSelf = DefaultPlayer.unretainedDefaultPlayer(for: inRefCon),
-                let peakLimiter = referenceToSelf.peakLimiter,
+                let peakLimiter = Unmanaged<AudioProcessingTapProxy>.fromOpaque(inRefCon).takeUnretainedValue().peakLimiter,
                 let ioData
             else {
                 return -1
@@ -796,7 +796,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
 
         // there's a bug that when playing over AirPlay to a HomePod, seeking in stream that's already where you are up to sometimes doesn't work, this is a weird workaround for that case
         // https://github.com/shiftyjelly/pocketcasts-ios/issues/1936 is worth a read if you ever come here thinking you want to change this code
-        if round(startingTime) != round(currentTime()) {
+        if round(startingTime) != round(currentTime) {
             seekTo(startingTime, completion: nil)
         }
 
@@ -820,7 +820,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
                         return
                     }
 
-                    if !self.buffering() || !self.shouldKeepPlaying {
+                    if !self.isBuffering || !self.shouldKeepPlaying {
                         self.endBackgroundTask()
                         timer.invalidate()
                     }
@@ -868,7 +868,7 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
             // We're going to be very explicit about the trigger for this to prevent triggering it when we don't want to
 
             // Only apply the logic when playing over AirPlay
-            guard PlaybackManager.shared.playingOverAirplay(), let self else { return }
+            guard PlaybackManager.shared.isPlayingOverAirplay, let self else { return }
 
             // We'll keep track of the previous statuses and compare against them in the check below
             defer {
@@ -939,8 +939,8 @@ class DefaultPlayer: PlaybackProtocol, Hashable {
                 let duration = CMTimeGetSeconds(itemThatFinished.duration)
                 let upTo = CMTimeGetSeconds(itemThatFinished.currentTime())
 
-                let buffered = self.futureBufferAvailable()
-                let isBuffering = self.buffering()
+                let buffered = self.futureBufferAvailable
+                let isBuffering = self.isBuffering
 
                 // Check if this is a spurious notification (more than 5% away from end)
                 // If it is, we do not want to reset shouldKeepPlaying and will let the player continue on its way

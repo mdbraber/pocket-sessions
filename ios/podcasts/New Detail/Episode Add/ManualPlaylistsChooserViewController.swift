@@ -14,12 +14,17 @@ class ManualPlaylistsChooserViewController: PCViewController {
     /// The list currently shown in the table. Equal to `allManualPlaylists` unless a search is filtering it.
     private var manualPlaylists: [EpisodeFilter] = []
     private var initialSelectedPlaylists: Set<String> = []
+    private var selectedEpisodesCountByPlaylist: [String: Int] = [:]
     private var newSelectedPlaylists: Set<String> = []
     private var searchController: PCSearchBarController?
     private let episodes: [Episode]
     private let suggestedName: String?
     private let analyticsSource: String
     private let dataManager = DataManager.shared
+
+    /// Called once the user is done with the chooser, so a flow that opened it — such as
+    /// multi-select — can wrap itself up. Not called when the chooser is closed instead.
+    var onCompletion: (() -> Void)?
 
     private var tableView: ThemeableTable! {
         didSet {
@@ -126,16 +131,20 @@ class ManualPlaylistsChooserViewController: PCViewController {
 
         setupSearchController()
 
+        let doneButtonBottomConstraint = doneButton.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        doneButtonBottomConstraint.priority = .defaultLow
         NSLayoutConstraint.activate([
             footerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 0),
             footerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: 0),
-            footerView.heightAnchor.constraint(equalToConstant: 110),
+            footerView.topAnchor.constraint(equalTo: doneButton.topAnchor, constant: -16),
             footerView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
 
-            doneButton.leadingAnchor.constraint(equalTo: footerView.leadingAnchor, constant: 16),
-            doneButton.trailingAnchor.constraint(equalTo: footerView.trailingAnchor, constant: -16),
-            doneButton.bottomAnchor.constraint(equalTo: footerView.bottomAnchor, constant: -34),
-            doneButton.topAnchor.constraint(equalTo: footerView.topAnchor, constant: 16),
+            doneButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            doneButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            doneButton.heightAnchor.constraint(equalToConstant: 60),
+            doneButton.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor),
+            doneButton.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -16),
+            doneButtonBottomConstraint,
 
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 0),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: 0),
@@ -146,22 +155,12 @@ class ManualPlaylistsChooserViewController: PCViewController {
         allManualPlaylists = dataManager.allManualPlaylists(includeDeleted: false)
         manualPlaylists = allManualPlaylists
 
-        if episodes.count == 1, let episode = episodes.first {
-            let uuids = dataManager.manualPlaylistUUIDs(for: episode.uuid)
-            initialSelectedPlaylists = Set(uuids)
-        } else {
-            // For bulk episodes, find playlists that contain ALL selected episodes
-            var playlistsContainingAllEpisodes: Set<String> = []
-            for playlist in allManualPlaylists {
-                let allEpisodesInPlaylist = episodes.allSatisfy { episode in
-                    dataManager.manualPlaylistUUIDs(for: episode.uuid).contains(playlist.uuid)
-                }
-                if allEpisodesInPlaylist {
-                    playlistsContainingAllEpisodes.insert(playlist.uuid)
-                }
+        for episode in episodes {
+            for uuid in dataManager.manualPlaylistUUIDs(for: episode.uuid) {
+                selectedEpisodesCountByPlaylist[uuid, default: 0] += 1
             }
-            initialSelectedPlaylists = playlistsContainingAllEpisodes
         }
+        initialSelectedPlaylists = Set(selectedEpisodesCountByPlaylist.filter { $0.value == episodes.count }.keys)
         newSelectedPlaylists = initialSelectedPlaylists
     }
 
@@ -216,6 +215,7 @@ class ManualPlaylistsChooserViewController: PCViewController {
             // Fork (Sessions): a hand-add into a session's store is an explicit USER add —
             // pin it so the feeder's prune never sweeps it back out.
             SessionManager.shared.pinDirectAdd(episodeUuids: episodes.map(\.uuid), storePlaylistUuid: playlist.uuid)
+            PlaylistManager.checkForAutoDownloads(in: playlist)
         }
 
         // Fork: remember an unambiguous target so the Add to… swipe can offer a
@@ -226,7 +226,9 @@ class ManualPlaylistsChooserViewController: PCViewController {
 
         let showAddedToast = !added.isEmpty && !changedPlaylists.isEmpty
 
-        dismiss(animated: true) {
+        dismiss(animated: true) { [onCompletion = self.onCompletion] in
+            onCompletion?()
+
             guard showAddedToast else {
                 return
             }
@@ -287,7 +289,7 @@ extension ManualPlaylistsChooserViewController: UITableViewDelegate, UITableView
         default:
             let playlist = manualPlaylists[indexPath.row]
             let episodeIsInPlaylist = initialSelectedPlaylists.contains(playlist.uuid)
-            let onToggleChange: (Bool) -> Void = { [weak self] selected in
+            let onToggleChange: (Bool) -> Void = { [weak self, weak tableView] selected in
                 guard let self else { return }
 
                 if selected {
@@ -300,7 +302,7 @@ extension ManualPlaylistsChooserViewController: UITableViewDelegate, UITableView
                 } else {
                     self.newSelectedPlaylists.remove(playlist.uuid)
                 }
-                tableView.reloadRows(at: [indexPath], with: .none)
+                tableView?.reloadRows(at: [indexPath], with: .none)
             }
             let isSelected = Binding<Bool>(
                 get: { [weak self] in
@@ -318,7 +320,7 @@ extension ManualPlaylistsChooserViewController: UITableViewDelegate, UITableView
                 isSelected: isSelected,
                 canBeDisabled: !episodeIsInPlaylist,
                 analyticsSource: analyticsSource,
-                additionalEpisodesCount: episodes.count
+                additionalEpisodesCount: episodes.count - selectedEpisodesCountByPlaylist[playlist.uuid, default: 0]
             )
         }
         return cell

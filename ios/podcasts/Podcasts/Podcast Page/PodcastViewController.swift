@@ -23,6 +23,21 @@ enum PodcastFeedReloadSource {
     }
 }
 
+/// Where the podcast screen was opened from, sent as the `source` property of `podcast_screen_shown`.
+/// The raw values match the ones the Android app sends, so the event can be compared across platforms.
+enum PodcastScreenSource: String {
+    case podcastList = "podcast_list"
+    case search
+    case episodeDetails = "episode_details"
+    case discover
+    case player
+    case bottomShelf = "bottom_shelf"
+    case podcastScreen = "podcast_screen"
+    case shareList = "share_list"
+    case notification
+    case unknown
+}
+
 protocol PodcastActionsDelegate: AnyObject {
     var currentViewModePublisher: AnyPublisher<PodcastViewController.ViewMode, Never> { get }
     func isSummaryExpanded() -> Bool
@@ -70,6 +85,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
     var uuidsThatMatchSearch = [String]()
     var featuredPodcast = false
     var listUuid: String?
+    var screenSource: PodcastScreenSource = .unknown
     var summaryExpanded = false
     var currentViewMode: ViewMode = .episodes
 
@@ -180,7 +196,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
     @MainActor
     var isMultiSelectEnabled = false {
         didSet {
-            setEnclosingTabBarHidden(isMultiSelectEnabled, animated: false)
+            setHidesEnclosingTabBar(isMultiSelectEnabled, animated: false)
             // For non-episode cells we don't enable editing. It needs to be for Bookmarks and already if for You Might Like.
             if currentViewMode == .episodes {
                 self.episodesTable.beginUpdates()
@@ -423,7 +439,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
     }
 
     func showLogin(message: String?) {
-        let loginViewController = LoginCoordinator.make()
+        let loginViewController = LoginCoordinator.make(traitCollection: traitCollection)
         present(loginViewController, animated: true)
         if let message {
             Toast.show(message)
@@ -522,7 +538,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
 
         hasAppearedAlready = true // we use this so the page doesn't double load from viewDidLoad and viewDidAppear
 
-        var properties = ["uuid": podcastUUID]
+        var properties = ["uuid": podcastUUID, "source": screenSource.rawValue]
         if let listUuid {
             properties["list_id"] = listUuid
         }
@@ -706,7 +722,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
             break
         }
 
-        let uuidsToFilter = isSearching ? uuidsThatMatchSearch : nil
+        let uuidsToFilter = searchUuidsToFilter
         let refreshOperation = PodcastEpisodesRefreshOperation(podcast: podcast, uuidsToFilter: uuidsToFilter) { [weak self] newData in
             guard let self else { return }
 
@@ -761,9 +777,11 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
                 finalData[1] = ArraySection(model: "episodes", elements: [placeholder])
             } else if needsNoEpisodesMessage {
                 let archivedCount = self.archivedEpisodeCount()
-                let message = L10n.podcastArchivedMsg(archivedCount.localized())
-                let placeholder = AllArchivedPlaceholder(archived: archivedCount, message: message)
-                finalData[1] = ArraySection(model: "episodes", elements: [placeholder])
+                if archivedCount > 0 {
+                    let message = archivedCount == 1 ? L10n.podcastArchivedMsgSingular : L10n.podcastArchivedMsg(archivedCount.localized())
+                    let placeholder = AllArchivedPlaceholder(archived: archivedCount, message: message)
+                    finalData[1] = ArraySection(model: "episodes", elements: [placeholder])
+                }
             }
 
             if animated {
@@ -785,7 +803,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
             }
             // Instant restore when switching back to this tab later.
             self.cachedEpisodesTabData = finalData
-            self.updateSearchHeader()
+            self.updateSearchHeader(uuidsToFilter: uuidsToFilter)
             if self.isMultiSelectEnabled {
                 self.updateSelectAllBtn()
             }
@@ -1027,17 +1045,21 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
         podcast
     }
 
-    func episodeCount() -> Int {
+    var searchUuidsToFilter: [String]? {
+        isSearching ? uuidsThatMatchSearch : nil
+    }
+
+    func episodeCount(uuidsToFilter: [String]? = nil) -> Int {
         guard let podcast else { return 0 }
 
-        return DataManager.shared.count(query: "SELECT COUNT(*) FROM \(DataManager.episodeTableName) WHERE podcast_id == ?", values: [podcast.id])
+        return EpisodesDataManager().episodeCount(for: podcast, uuidsToFilter: uuidsToFilter)
     }
 
     /// Fork: what the Episodes tab currently shows, after the display filters.
-    func archivedEpisodeCount() -> Int {
+    func archivedEpisodeCount(uuidsToFilter: [String]? = nil) -> Int {
         guard let podcast else { return 0 }
 
-        return DataManager.shared.count(query: "SELECT COUNT(*) FROM \(DataManager.episodeTableName) WHERE podcast_id == ? AND archived = 1", values: [podcast.id])
+        return EpisodesDataManager().archivedEpisodeCount(for: podcast, uuidsToFilter: uuidsToFilter)
     }
 
     /// Fork: how many of the rows on screen still wear the unread dot. Counted from the
@@ -1055,7 +1077,18 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
 
         let settingsController = PodcastSettingsViewController(podcast: podcast)
         settingsController.episodes = episodeInfo
-        navigationController?.pushViewController(settingsController, animated: true)
+        // Check the window's traits: MainTabBarController can leave its children with a compact horizontal size class on iPad
+        if let windowTraits = view.window?.traitCollection, windowTraits.horizontalSizeClass == .regular, windowTraits.verticalSizeClass == .regular {
+            settingsController.onUnsubscribe = { [weak self] in
+                self?.dismiss(animated: true)
+                self?.navigationController?.popToRootViewController(animated: true)
+            }
+            let navController = SJUIUtils.navController(for: settingsController)
+            navController.modalPresentationStyle = .formSheet
+            present(navController, animated: true)
+        } else {
+            navigationController?.pushViewController(settingsController, animated: true)
+        }
         Analytics.track(.podcastScreenSettingsTapped)
     }
 
@@ -1695,7 +1728,9 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
             popoverPresentationController.permittedArrowDirections = [.down]
             popoverPresentationController.sourceView = button
             popoverPresentationController.sourceRect = button.bounds
-            popoverPresentationController.backgroundColor = ThemeColor.primaryUi01()
+            if !LiquidGlass.isEnabled {
+                popoverPresentationController.backgroundColor = ThemeColor.primaryUi01()
+            }
         }
         return vc
     }
@@ -1755,38 +1790,12 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
             popoverPresentationController.permittedArrowDirections = [.down]
             popoverPresentationController.sourceView = sourceView
             popoverPresentationController.sourceRect = sourceRect
-            popoverPresentationController.backgroundColor = ThemeColor.primaryUi01()
+            if !LiquidGlass.isEnabled {
+                popoverPresentationController.backgroundColor = ThemeColor.primaryUi01()
+            }
         }
         present(vc, animated: true)
         return vc
-    }
-
-    // MARK: - Long press actions
-
-    func archiveAll(startingAt: Episode) {
-        guard let podcast else { return }
-
-        DispatchQueue.global().async { [weak self] in
-            guard let allObjects = self?.episodeInfo[safe: 1]?.elements, !allObjects.isEmpty else { return }
-
-            var haveFoundFirst = false
-            for object in allObjects {
-                guard let listEpisode = object as? ListEpisode else { continue }
-
-                if !haveFoundFirst, listEpisode.episode.uuid != startingAt.uuid { continue }
-
-                haveFoundFirst = true
-                if listEpisode.episode.archived { continue }
-
-                EpisodeManager.archiveEpisode(episode: listEpisode.episode, fireNotification: false)
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                guard let strongSelf = self else { return }
-
-                strongSelf.loadLocalEpisodes(podcast: podcast, animated: false)
-            }
-        }
     }
 
     // MARK: - Accessibility fix

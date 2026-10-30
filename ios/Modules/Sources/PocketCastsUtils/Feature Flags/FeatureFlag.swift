@@ -137,9 +137,6 @@ public enum FeatureFlag: String, CaseIterable {
     /// Uses the PlaylistMetadataLoader cache before running the query (the query will update when it's done)
     case playlistDataCacheBeforeQuery
 
-    /// Ignores play remote commands when another app is playing non-mixable audio
-    case ignorePlayWithOtherAudio
-
     /// Use cellular-specific network APIs instead of expensive network APIs
     case useCellularNetworkApis
 
@@ -253,6 +250,19 @@ public enum FeatureFlag: String, CaseIterable {
     /// Show the What's New feed's research messages, which ask the user to answer a poll
     case whatsNewPolls
 
+    /// Don't pause on a route change while a play request is activating the audio session
+    case ignoreRouteChangeWhilePlayRequestPending
+
+    /// Ignore non-200 responses (such as 304 Not Modified) to the background Up Next sync instead of treating them as an empty queue
+    case ignoreUnsuccessfulBackgroundUpNextSync
+
+    /// Show the full screen player and its tabs side by side on large screens (iOS 27.1+),
+    /// over a blurred artwork background
+    case largeScreenNowPlaying
+
+    /// Show the synced transcript timing debug overlay at the bottom of the transcript (debug builds only)
+    case transcriptDebugOverlay
+
     public var enabled: Bool {
         if let overriddenValue = FeatureFlagOverrideStore().overriddenValue(for: self) {
             return overriddenValue
@@ -357,8 +367,6 @@ public enum FeatureFlag: String, CaseIterable {
             true
         case .playlistDataCacheBeforeQuery:
             true
-        case .ignorePlayWithOtherAudio:
-            true
         case .useCellularNetworkApis:
             true
         case .optimizeManualPlaylistQueries:
@@ -428,8 +436,16 @@ public enum FeatureFlag: String, CaseIterable {
         case .newEpisodeNotificationsPushOptOut:
             true
         case .whatsNewFeed:
-            BuildEnvironment.current == .debug
+            true
         case .whatsNewPolls:
+            false
+        case .ignoreRouteChangeWhilePlayRequestPending:
+            true
+        case .ignoreUnsuccessfulBackgroundUpNextSync:
+            true
+        case .largeScreenNowPlaying:
+            true
+        case .transcriptDebugOverlay:
             false
         }
     }

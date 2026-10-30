@@ -73,13 +73,13 @@ extension PodcastEpisodeSortOrder {
     var description: String {
         switch self {
         case .titleAtoZ:
-            return L10n.podcastsEpisodeSortTitleAToZ.localizedCapitalized
+            return L10n.podcastsEpisodeSortTitleAToZ
         case .titleZtoA:
-            return L10n.podcastsEpisodeSortTitleZToA.localizedCapitalized
+            return L10n.podcastsEpisodeSortTitleZToA
         case .newestToOldest:
-            return L10n.podcastsEpisodeSortNewestToOldest.localizedCapitalized
+            return L10n.podcastsEpisodeSortNewestToOldest
         case .oldestToNewest:
-            return L10n.podcastsEpisodeSortOldestToNewest.localizedCapitalized
+            return L10n.podcastsEpisodeSortOldestToNewest
         case .shortestToLongest:
             return L10n.podcastsEpisodeSortShortestToLongest
         case .longestToShortest:
@@ -294,7 +294,7 @@ extension PlayerAction {
         case .addToPlaylist:
             return L10n.playlistManualEpisodeAddToPlaylist
         case .videoToggle:
-            return PlaybackManager.shared.shouldRenderVideo() ? L10n.playerActionHideVideo : L10n.playerActionShowVideo
+            return PlaybackManager.shared.shouldRenderVideo ? L10n.playerActionHideVideo : L10n.playerActionShowVideo
         case .goToSession:
             return L10n.playerActionGoToSession
         }
@@ -343,7 +343,7 @@ extension PlayerAction {
         case .addToPlaylist:
             return "playlist-add-episode"
         case .videoToggle:
-            return PlaybackManager.shared.shouldRenderVideo() ? "video_off" : "video_on"
+            return PlaybackManager.shared.shouldRenderVideo ? "video_off" : "video_on"
         case .goToSession:
             return "rectangle.stack"
         }
@@ -381,7 +381,7 @@ extension PlayerAction {
         case .addToPlaylist:
             return "playlist-add-episode"
         case .videoToggle:
-            return PlaybackManager.shared.shouldRenderVideo() ? "video_off" : "video_on"
+            return PlaybackManager.shared.shouldRenderVideo ? "video_off" : "video_on"
         case .goToSession:
             return "rectangle.stack"
         }
@@ -392,7 +392,7 @@ extension PlayerAction {
         case .starEpisode, .shareEpisode:
             return episode is Episode
         case .videoToggle:
-            return PlaybackManager.shared.canToggleVideoRendering()
+            return PlaybackManager.shared.canToggleVideoRendering
         default:
             return true
         }
