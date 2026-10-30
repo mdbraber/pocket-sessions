@@ -117,6 +117,8 @@ class PlaybackManager: ServerPlaybackDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(handleEpisodeDidUpdate(_:)), name: Constants.Notifications.userEpisodeUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleEpisodeDidDownload(_:)), name: Constants.Notifications.episodeDownloaded, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateExtraActions), name: Constants.Notifications.extraMediaSessionActionsChanged, object: nil)
+        // Fork: keep the session framing consistent however the session pointer changes.
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionPointerMayHaveChanged), name: Constants.Notifications.playbackSessionChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshRemoteCommands), name: Constants.Notifications.remoteCommandSettingsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateNowPlayingInfo), name: Constants.Notifications.userEpisodeUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateAllNowPlayingData), name: .episodeEmbeddedArtworkLoaded, object: nil)
@@ -173,14 +175,19 @@ class PlaybackManager: ServerPlaybackDelegate {
         queue.recordUpNextUserInteraction()
     }
 
-    func load(episode: BaseEpisode, autoPlay: Bool, overrideUpNext: Bool, saveCurrentEpisode: Bool = true, completion: (() -> Void)? = nil) {
+    /// Fork: `fromUpNext` marks an episode picked from the Up Next list — it plays as an Up Next
+    /// episode (pausing an active session) even when that session also holds it.
+    func load(episode: BaseEpisode, autoPlay: Bool, overrideUpNext: Bool, saveCurrentEpisode: Bool = true, fromUpNext: Bool = false, completion: (() -> Void)? = nil) {
         FileLog.shared.addMessage("Loading \(episode.displayableTitle()) with UUID \(episode.uuid) autoPlay \(autoPlay) overrideUpNext: \(overrideUpNext)")
 
-        let interruptedEpisodeIsFromSession = prepareSessionState(forLoading: episode)
+        // Fork: decided before the framing changes below — the interrupted episode's row stays in
+        // Up Next when it's a genuine queue entry, and goes when it was only parked by a session.
+        let keepInterruptedRow = shouldKeepCurrentRowInQueue(finishing: false)
+        prepareSessionState(forLoading: episode, fromUpNext: fromUpNext)
 
         // if the user has built an Up Next list, preserve that but make this the currently playing episode
         if !overrideUpNext, queue.upNextCount() > 0, let currEpisode = currentEpisode, currEpisode.uuid != episode.uuid {
-            switchTo(episodeToPlay: episode, moveExistingToUpNext: !interruptedEpisodeIsFromSession, autoPlay: autoPlay, completion: completion)
+            switchTo(episodeToPlay: episode, moveExistingToUpNext: keepInterruptedRow, fromUpNext: fromUpNext, autoPlay: autoPlay, completion: completion)
 
             return
         }
@@ -188,25 +195,28 @@ class PlaybackManager: ServerPlaybackDelegate {
         performLoad(episode: episode, autoPlay: autoPlay, overrideUpNext: overrideUpNext, saveCurrentEpisode: saveCurrentEpisode, completion: completion)
     }
 
-    /// Updates the session bookkeeping for the episode about to load, and returns whether the
-    /// interrupted episode was playing as part of a session
-    private func prepareSessionState(forLoading episode: BaseEpisode) -> Bool {
+    /// Updates the session bookkeeping for the episode about to load. `fromUpNext` marks an
+    /// episode picked from the Up Next list: it plays as an Up Next episode even when the active
+    /// session also holds it.
+    private func prepareSessionState(forLoading episode: BaseEpisode, fromUpNext: Bool = false) {
         let episodeIsChanging = episode.uuid != currentEpisode?.uuid
-        // The "shared into Up Next" promotion is per-episode — a new current episode starts unshared.
-        if episodeIsChanging { sessionEpisodeSharedToQueueUuid = nil }
-        // Captured before the reset below: an interrupted session episode must not be
-        // pushed into Up Next — it stays in the (paused) session's own list.
-        let interruptedEpisodeIsFromSession = currentEpisodeIsFromSession
 
         // Fork: playing an episode that BELONGS to the active session is a jump
         // within it — episode card, list row, wherever the tap came from. Only
-        // choosing something outside the session pauses it.
+        // choosing something outside the session (or picking it from Up Next) pauses it.
         let jumpingWithinSession = episodeIsChanging
+            && !fromUpNext
             && !isLoadingSessionEpisode && !Settings.playbackSessionPaused
             && activeSessionContains(episode: episode)
 
         if episodeIsChanging, !isLoadingSessionEpisode {
-            currentEpisodeIsFromSession = jumpingWithinSession
+            if jumpingWithinSession, let session = Settings.playbackSession {
+                // Rows past the head are always genuine Up Next entries, so an existing row means
+                // the episode really is queued too.
+                frameAsSessionEpisode(episode, session: session, genuinelyQueued: queue.contains(episode: episode))
+            } else {
+                clearSessionFraming()
+            }
         }
 
         // explicitly playing something else pauses the session — it stays saved and
@@ -217,25 +227,25 @@ class PlaybackManager: ServerPlaybackDelegate {
             FileLog.shared.addMessage("Playback session paused: a different episode was played explicitly")
             Settings.playbackSessionPaused = true
         }
-
-        return interruptedEpisodeIsFromSession
     }
 
-    private func switchTo(episodeToPlay: BaseEpisode, moveExistingToUpNext: Bool = true, autoPlay: Bool, completion: (() -> Void)? = nil) {
+    private func switchTo(episodeToPlay: BaseEpisode, moveExistingToUpNext: Bool = true, fromUpNext: Bool = false, autoPlay: Bool, completion: (() -> Void)? = nil) {
         cancelUpdateTimer()
 
         if let previousEpisode = currentEpisode, !moveExistingToUpNext {
             queue.remove(episode: previousEpisode, fireNotification: false)
         }
-        _ = prepareSessionState(forLoading: episodeToPlay)
+        prepareSessionState(forLoading: episodeToPlay, fromUpNext: fromUpNext)
 
-        performLoad(episode: episodeToPlay, autoPlay: autoPlay, overrideUpNext: false, saveCurrentEpisode: false, completion: completion)
+        // Fork: a kept interrupted row must survive even when it is the queue's only entry —
+        // performLoad would otherwise replace the whole (one-row) Up Next with the new episode.
+        performLoad(episode: episodeToPlay, autoPlay: autoPlay, overrideUpNext: false, saveCurrentEpisode: false, preserveQueue: moveExistingToUpNext, completion: completion)
 
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
     }
 
-    private func performLoad(episode: BaseEpisode, autoPlay: Bool, overrideUpNext: Bool, saveCurrentEpisode: Bool, completion: (() -> Void)?) {
+    private func performLoad(episode: BaseEpisode, autoPlay: Bool, overrideUpNext: Bool, saveCurrentEpisode: Bool, preserveQueue: Bool = false, completion: (() -> Void)?) {
         let episodeIsChanging = episode.uuid != currentEpisode?.uuid
 
         // A new episode shouldn't inherit the previous one's "watch downloaded video" choice.
@@ -253,7 +263,7 @@ class PlaybackManager: ServerPlaybackDelegate {
 
         // pressing play/pause when using the Effects Player will cause the code to go through here again, but we only need to mess with the Up Next if we're not playing the same episode anymore
         if episodeIsChanging {
-            if overrideUpNext || queue.upNextCount() == 0 {
+            if overrideUpNext || (queue.upNextCount() == 0 && !preserveQueue) {
                 queue.overrideAllEpisodesWith(episode: episode)
             } else {
                 queue.pushNewCurrentlyPlaying(episode: episode)
@@ -781,16 +791,12 @@ class PlaybackManager: ServerPlaybackDelegate {
 
             // Removing the playing episode is an explicit "not this" — autoplay's
             // "keep going from the last-played list" magic stays out of it. The queue
-            // takes over; with nothing queued a paused session resumes; else playback
-            // simply ends. (Autoplay still applies to natural episode completion.)
+            // takes over; with nothing queued a paused session resumes (at its resume point,
+            // never on the episode being removed); else playback simply ends. (Autoplay still
+            // applies to natural episode completion.)
             if queue.upNextCount() > 0 {
                 playNextEpisode(autoPlay: isPlaying)
-            } else if Settings.playbackSession != nil, Settings.playbackSessionPaused {
-                Settings.playbackSessionPaused = false
-                if !advanceSessionIfNeeded(autoPlay: isPlaying, requireSessionEpisode: false) {
-                    endPlayback(saveCurrentEpisode: saveCurrentEpisode)
-                }
-            } else {
+            } else if !resumePausedSessionReplacingCurrent(autoPlay: isPlaying) {
                 endPlayback(saveCurrentEpisode: saveCurrentEpisode)
             }
 
@@ -802,6 +808,25 @@ class PlaybackManager: ServerPlaybackDelegate {
         }
     }
 
+    /// Fork: "Remove from Up Next" (as opposed to the generic `removeIfPlayingOrQueued`, which
+    /// archive/delete/mark-played also use). On the episode playing FROM a session it only drops
+    /// the Up Next membership — the session keeps playing it, and its head row turns back into
+    /// session-parking bookkeeping. Anything else is removed exactly as before.
+    func removeFromUpNext(episode: BaseEpisode, userInitiated: Bool) {
+        guard currentEpisodeIsFromSession, isCurrentEpisode(uuid: episode.uuid) else {
+            removeIfPlayingOrQueued(episode: episode, fireNotification: true, userInitiated: userInitiated)
+            return
+        }
+        if userInitiated {
+            AnalyticsEpisodeHelper.shared.episodeRemovedFromUpNext(episode: episode)
+        }
+        guard Settings.playbackSessionFramedEpisodeQueued else { return }
+        FileLog.shared.addMessage("Playback session: removed the playing session episode from Up Next; it keeps playing from the session")
+        Settings.playbackSessionFramedEpisodeQueued = false
+        NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
+        NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
+    }
+
     func bulkRemoveQueued(uuids: [String]) {
         queue.bulkDelete(uuids: uuids)
     }
@@ -810,8 +835,10 @@ class PlaybackManager: ServerPlaybackDelegate {
         if upNextIndex >= queue.upNextCount() { return }
 
         if let episodeToPlay = queue.episodeAt(index: upNextIndex) {
-            // An interrupted session episode returns to its session, never into Up Next
-            switchTo(episodeToPlay: episodeToPlay, moveExistingToUpNext: !currentEpisodeIsFromSession, autoPlay: true)
+            // An interrupted session episode returns to its session, never into Up Next (unless
+            // it's genuinely queued too). Picked from Up Next, the episode plays as an Up Next
+            // episode even when the active session also holds it.
+            switchTo(episodeToPlay: episodeToPlay, moveExistingToUpNext: shouldKeepCurrentRowInQueue(finishing: false), fromUpNext: true, autoPlay: true)
         }
     }
 
@@ -821,10 +848,87 @@ class PlaybackManager: ServerPlaybackDelegate {
 
     /// True while the now-playing episode came from the playback session rather than the
     /// queue. Session episodes never move into Up Next when interrupted — they stay in the
-    /// (paused) session's own list instead. Seeded for app relaunch mid-session.
-    private lazy var currentEpisodeIsFromSession: Bool = {
-        Settings.playbackSession != nil && !Settings.playbackSessionPaused
-    }()
+    /// (paused) session's own list instead.
+    ///
+    /// Fork: derived from the persisted framing (`Settings.playbackSessionFramedEpisode`), so it
+    /// survives a relaunch and can't drift: it only holds while the framed episode is still the
+    /// current one AND the framed session is still the active pointer. A pointer changed from
+    /// anywhere, or an Up Next head replaced by sync, drops it automatically.
+    private var currentEpisodeIsFromSession: Bool {
+        migrateSessionFramingIfNeeded()
+        guard let framed = Settings.playbackSessionFramedEpisode,
+              let session = Settings.playbackSession, session.uuid == framed.sessionUuid,
+              let current = currentEpisode else { return false }
+        return current.uuid == framed.episodeUuid
+    }
+
+    /// Marks `episode` as playing from `session`. Set BEFORE the load swaps it in, so the load's
+    /// own notifications already frame it as the session's head row (the derived flag only turns
+    /// true once it is the current episode).
+    private func frameAsSessionEpisode(_ episode: BaseEpisode, session: PlaybackSession, genuinelyQueued: Bool) {
+        Settings.playbackSessionFramedEpisode = (session.uuid, episode.uuid)
+        Settings.playbackSessionFramedEpisodeQueued = genuinelyQueued
+        if Settings.playbackSession == session {
+            Settings.playbackSessionLastEpisodeUuid = episode.uuid
+        }
+    }
+
+    private func clearSessionFraming() {
+        guard Settings.playbackSessionFramedEpisode != nil else { return }
+        Settings.playbackSessionFramedEpisode = nil
+    }
+
+    private static let sessionFramingMigratedKey = "SJPlaybackSessionFramingMigrated"
+    private var sessionFramingMigrated = false
+
+    /// One-time upgrade from the in-memory flag: a session that was active (not paused) at the
+    /// last launch was playing its current episode, as the old seed assumed.
+    private func migrateSessionFramingIfNeeded() {
+        guard !sessionFramingMigrated else { return }
+        sessionFramingMigrated = true
+        guard !UserDefaults.standard.bool(forKey: Self.sessionFramingMigratedKey) else { return }
+        UserDefaults.standard.set(true, forKey: Self.sessionFramingMigratedKey)
+        if let session = Settings.playbackSession, !Settings.playbackSessionPaused, let current = currentEpisode,
+           Settings.playbackSessionFramedEpisode == nil {
+            Settings.playbackSessionFramedEpisode = (session.uuid, current.uuid)
+            Settings.playbackSessionFramedEpisodeQueued = false
+        }
+    }
+
+    /// Whether the current episode's Up Next row should stay queued when it leaves the head. A
+    /// genuine Up Next head always stays (stock behaviour); a session episode's row stays only
+    /// when it's genuinely queued too, and isn't `finishing` (finished episodes leave Up Next).
+    private func shouldKeepCurrentRowInQueue(finishing: Bool) -> Bool {
+        guard currentEpisode != nil else { return false }
+        guard currentEpisodeIsFromSession else { return true }
+        return Settings.playbackSessionFramedEpisodeQueued && !finishing
+    }
+
+    /// Fork: keeps the session framing consistent with the pointer whoever changed it (this class,
+    /// settings sync, server follow, a deleted session). Deferred to the next main-loop turn so
+    /// playback's own multi-step updates have finished. An active (unpaused) pointer whose episode
+    /// isn't actually playing from it becomes a PAUSED session — the queue keeps playing and the
+    /// session resumes at its resume point when chosen — never a session that silently claims the
+    /// Up Next head.
+    @objc private func sessionPointerMayHaveChanged() {
+        DispatchQueue.main.async { [weak self] in self?.reconcileSessionFraming() }
+    }
+
+    private func reconcileSessionFraming() {
+        guard Settings.playbackSession != nil else {
+            clearSessionFraming()
+            return
+        }
+        if currentEpisodeIsFromSession {
+            if Settings.playbackSessionPaused { clearSessionFraming() }
+            return
+        }
+        clearSessionFraming()
+        if !Settings.playbackSessionPaused {
+            FileLog.shared.addMessage("Playback session: the current episode isn't playing from the active session — marking it paused")
+            Settings.playbackSessionPaused = true
+        }
+    }
 
     /// Whether the now-playing episode is being played AS part of the active session (not the
     /// queue). Settings sync uses this to keep the device that's actively playing a session
@@ -841,15 +945,12 @@ class PlaybackManager: ServerPlaybackDelegate {
         Settings.playbackSession != nil && currentEpisodeIsFromSession
     }
 
-    /// Fork: the session episode the user explicitly added to Up Next. A session episode normally plays
-    /// FROM its session and is hidden from Up Next (parked at the queue head as bookkeeping); once
-    /// shared it counts as a genuine, visible Up Next member too, so the same episode legitimately heads
-    /// both worlds. Keyed to the episode uuid and cleared whenever the current episode changes.
-    private var sessionEpisodeSharedToQueueUuid: String?
-
+    /// Fork: whether the session's playing episode is ALSO a genuine Up Next member — it was already
+    /// queued when the session played it, or the user added it to Up Next while it played. A session
+    /// episode is otherwise hidden from Up Next (parked at the queue head as bookkeeping); a genuine
+    /// one legitimately heads both worlds, and keeps its Up Next entry when it leaves the head.
     var currentSessionEpisodeIsSharedToQueue: Bool {
-        guard let uuid = sessionEpisodeSharedToQueueUuid else { return false }
-        return uuid == currentEpisode?.uuid && currentEpisodeIsFromSession
+        currentEpisodeIsFromSession && Settings.playbackSessionFramedEpisodeQueued
     }
 
     /// Fork: "Add to Up Next" on the session's currently-playing episode. It already sits at the head of
@@ -858,17 +959,48 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// normal `addToUpNext` instead.
     func shareCurrentSessionEpisodeToQueue() {
         guard currentEpisodeIsSessionSourced, let uuid = currentEpisode?.uuid, queue.contains(episodeUuid: uuid) else { return }
-        sessionEpisodeSharedToQueueUuid = uuid
+        Settings.playbackSessionFramedEpisodeQueued = true
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
     }
 
-    /// Starts a playback session: plays its first unfinished episode now (the interrupted
-    /// episode moves to the top of Up Next, like any "play now") and advances through the
-    /// session's list until it runs dry, then playback returns to the queue.
+    /// Fork: the one way a session episode becomes Now Playing (start, jump, resume, advance).
+    /// `session` must be (or be about to become) the active pointer. The interrupted episode's row
+    /// stays in Up Next when it's a genuine queue entry and goes when it was only session-parked —
+    /// `keepInterruptedRow` overrides that (false when the interrupted episode is being removed or
+    /// has finished). An episode that is already current is just re-framed: no queue mutation, no
+    /// player restart.
+    private func loadSessionEpisode(_ episode: BaseEpisode, session: PlaybackSession, autoPlay: Bool, keepInterruptedRow: Bool? = nil) {
+        if let current = currentEpisode, current.uuid == episode.uuid {
+            // A current Up Next episode is a genuine queue entry; a session one keeps its status.
+            let genuinelyQueued = keepInterruptedRow ?? (currentEpisodeIsFromSession ? Settings.playbackSessionFramedEpisodeQueued : true)
+            frameAsSessionEpisode(episode, session: session, genuinelyQueued: genuinelyQueued)
+            if autoPlay, !isPlaying { play() }
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
+            return
+        }
+
+        let keep = keepInterruptedRow ?? shouldKeepCurrentRowInQueue(finishing: false)
+        // Computed before the load moves rows: past the head, every row is a genuine Up Next entry.
+        let genuinelyQueued = queue.contains(episode: episode)
+        isLoadingSessionEpisode = true
+        defer { isLoadingSessionEpisode = false }
+        // Framed BEFORE switchTo, so its upNextQueueChanged / playbackTrackChanged notifications
+        // already frame it as the session's head row and not a freshly-added Up Next item. (load()
+        // leaves the framing alone while isLoadingSessionEpisode.)
+        frameAsSessionEpisode(episode, session: session, genuinelyQueued: genuinelyQueued)
+        switchTo(episodeToPlay: episode, moveExistingToUpNext: keep, autoPlay: autoPlay)
+    }
+
+    /// Starts a playback session: plays its first unfinished episode — or `startingAt`, when given
+    /// — now (the interrupted Up Next episode stays at the top of Up Next, like any "play now";
+    /// an interrupted session episode returns to its lineup) and advances through the session's
+    /// list until it runs dry, then playback returns to the queue.
     /// With `autoPlay: false` the session still becomes active and its first episode is
-    /// primed as Now Playing, but audio doesn't start (whatever was playing stops).
-    func startPlaybackSession(_ session: PlaybackSession, autoPlay: Bool = true) {
+    /// primed as Now Playing, but audio doesn't start (whatever was playing stops, unless it is
+    /// that same episode — then it's simply kept).
+    func startPlaybackSession(_ session: PlaybackSession, startingAt: BaseEpisode? = nil, autoPlay: Bool = true) {
         // Pull pending auto-add offers into the store ONCE, at start — not on every advance.
         // (Sessions are an iOS-only fork feature; the watch shares this file.)
         #if !os(watchOS)
@@ -878,36 +1010,18 @@ class PlaybackManager: ServerPlaybackDelegate {
             SessionManager.shared.ingestAutoAdd(session: storeSession)
         }
         #endif
-        guard let first = session.nextEpisode(after: nil) else { return }
+        guard let first = startingAt ?? session.nextEpisode(after: nil) else { return }
 
         FileLog.shared.addMessage("Starting playback session from \(session.type.rawValue) \(session.uuid)")
-        let interruptedEpisode = currentEpisode
-        // Whether what we're interrupting was itself a session episode — captured before the
-        // flag flips below. A session episode belongs to ITS lineup; switching sessions must
-        // never spill it into Up Next.
-        let interruptedWasFromSession = currentEpisodeIsFromSession
-        isLoadingSessionEpisode = true
-        defer { isLoadingSessionEpisode = false }
-        load(episode: first, autoPlay: autoPlay, overrideUpNext: false)
-        currentEpisodeIsFromSession = true
+        loadSessionEpisode(first, session: session, autoPlay: autoPlay)
 
         // Announce the session only after its first episode is loaded — announcing first
         // makes the UI briefly resolve "current episode" as the queue's top episode.
         Settings.playbackSession = session
         Settings.playbackSessionLastEpisodeUuid = first.uuid
 
-        // With an empty queue, load() replaces the whole Up Next table with the new episode,
-        // which would silently drop what was playing — put it back at the top of the queue.
-        // No add notification: this is session bookkeeping, not a user "Play Next" (the
-        // genie animation would fly the wrong episode).
-        if let interruptedEpisode, !interruptedWasFromSession, interruptedEpisode.uuid != first.uuid, !queue.contains(episode: interruptedEpisode) {
-            FileLog.shared.addMessage("Playback session: returning interrupted queue episode \(interruptedEpisode.displayableTitle()) to Up Next")
-            queue.add(episode: interruptedEpisode, fireNotification: false, partOfBulkAdd: false, toTop: true)
-            NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
-        }
-
-        // The session pointer and the session flag are both set now (load() fired its
-        // notifications before either was) — refresh so the UI re-reads and frames the session's
+        // The session pointer and the session framing are both set now (the load fired its
+        // notifications before the pointer was) — refresh so the UI re-reads and frames the session's
         // first episode as the head row rather than a freshly-added Up Next item.
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
     }
@@ -921,7 +1035,7 @@ class PlaybackManager: ServerPlaybackDelegate {
         guard currentEpisode != nil, Settings.playbackSession != nil else { return }
         FileLog.shared.addMessage("Adopting the current session episode into Up Next (pointer only, no restart)")
         Settings.playbackSession = nil
-        currentEpisodeIsFromSession = false
+        clearSessionFraming()
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
     }
@@ -930,15 +1044,25 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// belongs to the session it stops where it is, and playback hands over to the queue:
     /// Now Playing becomes the first (filter-matching) queued episode, playing if the
     /// session was. A paused session just clears — the queue is already playing.
+    /// Fork: a playing session episode that is genuinely in Up Next too simply carries on as Up
+    /// Next's now-playing episode (no restart) — dropping it would delete a real queue entry.
     func endPlaybackSession() {
         guard Settings.playbackSession != nil else { return }
-        let handOverToQueue = currentEpisodeIsFromSession && !Settings.playbackSessionPaused
+        let handOverToQueue = isPlayingSessionEpisode
+        let currentIsQueuedToo = currentSessionEpisodeIsSharedToQueue
         Settings.playbackSession = nil
+        clearSessionFraming()
         // Fork: no "Session ended" toast — session/Up Next play/pause/switch toasts are disabled.
         guard handOverToQueue else { return }
 
+        if currentIsQueuedToo {
+            FileLog.shared.addMessage("Playback session ended by user — its episode is in Up Next too, so it carries on from the queue")
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.playbackTrackChanged)
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
+            return
+        }
+
         let wasPlaying = isPlaying
-        currentEpisodeIsFromSession = false
         if queue.upNextCount() > 0 {
             FileLog.shared.addMessage("Playback session ended by user — handing playback to the Up Next queue")
             playNextEpisode(autoPlay: wasPlaying)
@@ -949,38 +1073,68 @@ class PlaybackManager: ServerPlaybackDelegate {
     }
 
     /// Plays a specific episode from the session without ending it, resuming the session
-    /// when it was paused. Resuming interrupts queue playback, so that episode returns to
+    /// when it was paused. Resuming interrupts queue playback, so that episode stays at
     /// the top of Up Next; jumping within an active session just swaps session episodes
     /// and the queue stays untouched. With `autoPlay: false` the session un-pauses and the
-    /// episode is primed as Now Playing, but audio doesn't start.
+    /// episode is primed as Now Playing, but audio doesn't start. The episode that is already
+    /// current is just kept (re-framed as the session's), never reloaded.
     func play(sessionEpisode episode: BaseEpisode, autoPlay: Bool = true) {
         guard let session = Settings.playbackSession else { return }
-        let resumingFromQueue = Settings.playbackSessionPaused
-        if resumingFromQueue {
+        let interrupted = currentEpisode
+        // Only an episode that was playing from THIS session belongs in its custom order.
+        let interruptedWasFromThisSession = currentEpisodeIsFromSession
+        if Settings.playbackSessionPaused {
             Settings.playbackSessionPaused = false
         }
-        let wasFromSession = currentEpisodeIsFromSession
-        let interrupted = wasFromSession && !resumingFromQueue ? currentEpisode : nil
-        // Resuming from queue playback returns that queue episode to the top of Up Next;
-        // jumping within the session must never push the session episode into the queue.
-        let moveExistingToUpNext = resumingFromQueue && !wasFromSession
-        isLoadingSessionEpisode = true
-        defer { isLoadingSessionEpisode = false }
-        // Mark the episode session-sourced BEFORE switchTo, so its upNextQueueChanged /
-        // playbackTrackChanged notifications already frame it as the session's head row and not a
-        // freshly-added Up Next item. (load() leaves the flag alone while isLoadingSessionEpisode,
-        // and switchTo's own switchingToDifferentUpNextEpisode guard keeps load off the
-        // interrupted-episode path, so setting it early is safe.)
-        currentEpisodeIsFromSession = true
-        switchTo(episodeToPlay: episode, moveExistingToUpNext: moveExistingToUpNext, autoPlay: autoPlay)
-        Settings.playbackSessionLastEpisodeUuid = episode.uuid
+        loadSessionEpisode(episode, session: session, autoPlay: autoPlay)
 
         // Symmetry with the queue: jumping within the session moves the interrupted
         // episode to the top of the session's custom order (a live mirror, so the
         // playlist reorders too). Computed sorts have no manual order to edit.
-        if let interrupted, interrupted.uuid != episode.uuid {
+        if let interrupted, interruptedWasFromThisSession, interrupted.uuid != episode.uuid {
             moveInterruptedSessionEpisodeToTop(interrupted, session: session)
         }
+    }
+
+    /// Fork: the playing session episode was just taken out of the lineup of `sessionUuid` (the
+    /// playback session's uuid, i.e. its store playlist). Only acts when that is the session it's
+    /// playing from — removing an episode from some other session, or from a session while it plays
+    /// from Up Next, leaves playback alone. `next` must be picked BEFORE the removal (see
+    /// `PlaybackSession.nextEpisode(after:excluding:)`), so the session continues with the following
+    /// episode instead of restarting from the top. A genuine Up Next row for the removed episode
+    /// stays queued.
+    func currentSessionEpisodeLeftLineup(sessionUuid: String, next: BaseEpisode?) {
+        guard isPlayingSessionEpisode, let session = Settings.playbackSession, session.uuid == sessionUuid else { return }
+        if let next {
+            FileLog.shared.addMessage("Playback session: playing episode left the lineup — continuing with \(next.displayableTitle())")
+            loadSessionEpisode(next, session: session, autoPlay: isPlaying)
+            return
+        }
+        FileLog.shared.addMessage("Playback session: playing episode left the lineup and nothing is left — returning to the Up Next queue")
+        if currentSessionEpisodeIsSharedToQueue {
+            adoptCurrentEpisodeIntoQueue()
+            return
+        }
+        Settings.playbackSession = nil
+        clearSessionFraming()
+        if queue.upNextCount() > 0 {
+            playNextEpisode(autoPlay: isPlaying)
+        } else {
+            endPlayback()
+        }
+    }
+
+    /// Fork: with nothing left in Up Next, a PAUSED session takes over — "playback returns" works
+    /// both ways (a dry session returns to Up Next; a dry Up Next returns to the paused session).
+    /// The current episode (finished or being removed) is never resumed and its row leaves Up Next.
+    /// Returns false when there's no paused session or nothing in it to play.
+    private func resumePausedSessionReplacingCurrent(autoPlay: Bool) -> Bool {
+        guard let session = Settings.playbackSession, Settings.playbackSessionPaused,
+              let resume = session.resumeEpisode(excluding: currentEpisode?.uuid) else { return false }
+        FileLog.shared.addMessage("Up Next ran dry — resuming the paused playback session at \(resume.displayableTitle())")
+        Settings.playbackSessionPaused = false
+        loadSessionEpisode(resume, session: session, autoPlay: autoPlay, keepInterruptedRow: false)
+        return true
     }
 
     private func moveInterruptedSessionEpisodeToTop(_ episode: BaseEpisode, session: PlaybackSession) {
@@ -1009,25 +1163,23 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// Advances within the active session instead of the queue. Returns false when there's
     /// no active session, or the session just ran dry (it's then ended, and the caller
     /// falls through to normal queue handling — which is the "return to your queue" step).
-    private func advanceSessionIfNeeded(autoPlay: Bool, requireSessionEpisode: Bool = true) -> Bool {
+    private func advanceSessionIfNeeded(autoPlay: Bool) -> Bool {
         guard let session = Settings.playbackSession, !Settings.playbackSessionPaused else { return false }
         // Only session playback advances the session — a queue episode playing while
         // a session is somehow unpaused must not get hijacked into it.
-        if requireSessionEpisode, !currentEpisodeIsFromSession { return false }
+        guard currentEpisodeIsFromSession else { return false }
 
         guard let next = session.nextEpisode(after: currentEpisode?.uuid) else {
             FileLog.shared.addMessage("Playback session finished — returning to the Up Next queue")
             Settings.playbackSession = nil
+            clearSessionFraming()
             // Fork: no "Session finished" toast — session/Up Next play/pause/switch toasts are disabled.
             return false
         }
 
         FileLog.shared.addMessage("Playback session: advancing to \(next.displayableTitle())")
-        isLoadingSessionEpisode = true
-        defer { isLoadingSessionEpisode = false }
-        switchTo(episodeToPlay: next, moveExistingToUpNext: false, autoPlay: autoPlay)
-        currentEpisodeIsFromSession = true
-        Settings.playbackSessionLastEpisodeUuid = next.uuid
+        // Finished or removed: the episode leaves Up Next too, genuine row or not (stock behaviour).
+        loadSessionEpisode(next, session: session, autoPlay: autoPlay, keepInterruptedRow: false)
         numberOfEpisodesToSleepAfter -= 1
         return true
     }
@@ -1051,7 +1203,7 @@ class PlaybackManager: ServerPlaybackDelegate {
         }
 
         queue.removeTopEpisode(fireNotification: false)
-        currentEpisodeIsFromSession = false
+        clearSessionFraming()
         chapterManager.clearChapterInfo()
         cleanupCurrentPlayer(permanent: !autoPlay)
 
@@ -1312,6 +1464,9 @@ class PlaybackManager: ServerPlaybackDelegate {
 
     func playingEpisodeChangedExternally() {
         FileLog.shared.addMessage("Playing episode changed externally")
+        // Fork: Up Next sync replaced the head — whatever was framed as playing from a session no
+        // longer is (the derived flag already drops it); an active session becomes paused.
+        reconcileSessionFraming()
         chapterManager.clearChapterInfo()
         cleanupCurrentPlayer(permanent: true)
 
@@ -1776,6 +1931,13 @@ class PlaybackManager: ServerPlaybackDelegate {
 
         // a playback session advances from its own list before the queue is consulted
         if advanceSessionIfNeeded(autoPlay: !(numberOfEpisodesToSleepAfter == 1)) { return }
+
+        // Fork: Up Next ran dry with a paused session saved — playback returns to the session
+        // (the same rule as removing the last Up Next episode; see removeIfPlayingOrQueued).
+        if queue.upNextCount() == 0, resumePausedSessionReplacingCurrent(autoPlay: numberOfEpisodesToSleepAfter != 1) {
+            numberOfEpisodesToSleepAfter -= 1
+            return
+        }
 
         // check to see if there's another episode we should be moving onto
         if queue.upNextCount() == 0 {

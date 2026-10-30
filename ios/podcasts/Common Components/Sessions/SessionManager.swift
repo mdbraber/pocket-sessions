@@ -1100,11 +1100,14 @@ class SessionManager {
     func play(episode: BaseEpisode, in session: Session) {
         guard let storeUuid = session.storePlaylistUuid else { return }
         let target = PlaybackSession(type: .playlist, uuid: storeUuid)
+        // Fork: switching sessions goes through the session start, which knows what to do with the
+        // interrupted episode (a genuine Up Next episode stays queued). Writing the pointer first and
+        // then "jumping" used to treat the Up Next episode as a session one and delete it.
         if Settings.playbackSession != target {
-            Settings.playbackSession = target
-            Settings.playbackSessionPaused = false
+            PlaybackManager.shared.startPlaybackSession(target, startingAt: episode)
+        } else {
+            PlaybackManager.shared.play(sessionEpisode: episode)
         }
-        PlaybackManager.shared.play(sessionEpisode: episode)
     }
 
     /// Stamps the active session as recently played once audio starts, whatever started it

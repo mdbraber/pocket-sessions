@@ -526,7 +526,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         let wasPlaying = PlaybackManager.shared.isPlaying
         if displayedWorld == .upNext {
             AnalyticsPlaybackHelper.shared.currentSource = .upNext
-            PlaybackManager.shared.load(episode: episode, autoPlay: wasPlaying, overrideUpNext: false)
+            PlaybackManager.shared.load(episode: episode, autoPlay: wasPlaying, overrideUpNext: false, fromUpNext: true)
             setNeedsReload()
             return
         }
@@ -751,7 +751,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
 
             if playOnTap {
                 AnalyticsPlaybackHelper.shared.currentSource = .upNext
-                PlaybackManager.shared.load(episode: episode, autoPlay: true, overrideUpNext: false)
+                PlaybackManager.shared.load(episode: episode, autoPlay: true, overrideUpNext: false, fromUpNext: true)
             } else {
                 showEpisodeDetailViewController(for: episode)
             }
