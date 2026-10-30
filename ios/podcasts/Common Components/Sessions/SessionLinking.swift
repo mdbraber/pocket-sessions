@@ -39,7 +39,9 @@ enum SessionLinking {
         let holdingPlaylists = Set(DataManager.shared.manualPlaylistUUIDs(for: episode.uuid))
         let containing = SessionStore.shared.sessions.filter { $0.storePlaylistUuid.map(holdingPlaylists.contains) ?? false }
 
-        PlaybackManager.shared.removeIfPlayingOrQueued(episode: episode, fireNotification: true, userInitiated: true)
+        // Fork: on the episode playing from a session this drops only its Up Next entry — the
+        // session keeps playing it (it used to advance the session and leave the episode queued).
+        PlaybackManager.shared.removeFromUpNext(episode: episode, userInitiated: true)
         completion?()
 
         guard !containing.isEmpty else { return }
@@ -74,7 +76,15 @@ enum SessionLinking {
             }
         }
 
-        PlaybackManager.shared.bulkRemoveQueued(uuids: episodeUuids)
+        // Fork: the episode playing from a session sits at the queue head as bookkeeping — a bulk
+        // delete would drop that row from under it. It only loses its Up Next membership instead.
+        var queuedUuids = episodeUuids
+        if PlaybackManager.shared.currentEpisodeIsSessionSourced,
+           let playing = PlaybackManager.shared.currentEpisode, queuedUuids.contains(playing.uuid) {
+            queuedUuids.removeAll { $0 == playing.uuid }
+            PlaybackManager.shared.removeFromUpNext(episode: playing, userInitiated: true)
+        }
+        PlaybackManager.shared.bulkRemoveQueued(uuids: queuedUuids)
         completion?()
 
         guard !membership.isEmpty else { return }

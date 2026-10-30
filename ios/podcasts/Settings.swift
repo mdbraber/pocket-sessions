@@ -737,6 +737,43 @@ class Settings: NSObject {
         }
     }
 
+    static let playbackSessionFramedSessionKey = "SJPlaybackSessionFramedSession"
+    static let playbackSessionFramedEpisodeKey = "SJPlaybackSessionFramedEpisode"
+    static let playbackSessionFramedEpisodeQueuedKey = "SJPlaybackSessionFramedEpisodeQueued"
+
+    /// Fork: which episode is playing FROM a session rather than from Up Next, and which session
+    /// (its playback uuid). Local only (never synced): `PlaybackManager` owns it and treats the
+    /// current episode as session-sourced only while this matches both the current episode and
+    /// the active pointer — so a pointer changed from anywhere (sync, another device, a delete)
+    /// or an Up Next head replaced by sync can never leave a stale "from session" framing behind,
+    /// and a relaunch restores the framing instead of guessing it.
+    static var playbackSessionFramedEpisode: (sessionUuid: String, episodeUuid: String)? {
+        get {
+            guard let sessionUuid = UserDefaults.standard.string(forKey: playbackSessionFramedSessionKey),
+                  let episodeUuid = UserDefaults.standard.string(forKey: playbackSessionFramedEpisodeKey) else { return nil }
+            return (sessionUuid, episodeUuid)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue.sessionUuid, forKey: playbackSessionFramedSessionKey)
+                UserDefaults.standard.set(newValue.episodeUuid, forKey: playbackSessionFramedEpisodeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: playbackSessionFramedSessionKey)
+                UserDefaults.standard.removeObject(forKey: playbackSessionFramedEpisodeKey)
+                UserDefaults.standard.removeObject(forKey: playbackSessionFramedEpisodeQueuedKey)
+            }
+        }
+    }
+
+    /// Fork: whether the framed session episode's Up Next row (it sits at the queue head while it
+    /// plays) is a GENUINE Up Next entry — it was already queued before the session played it, or
+    /// the user added it to Up Next while it played — rather than session-parking bookkeeping.
+    /// A genuine row is kept queued when the episode leaves the head; a parked one is deleted.
+    static var playbackSessionFramedEpisodeQueued: Bool {
+        get { UserDefaults.standard.bool(forKey: playbackSessionFramedEpisodeQueuedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: playbackSessionFramedEpisodeQueuedKey) }
+    }
+
     static let playbackSessionPausedKey = "SJPlaybackSessionPaused"
 
     /// Whether the saved session is paused: it stays collapsed in Up Next while the queue
@@ -2148,14 +2185,32 @@ struct PlaybackSession: Equatable {
     /// The episode to play after the given one finishes: the first unfinished episode
     /// after it in the session's order, wrapping back to earlier unfinished episodes when
     /// the tail is done. nil only when everything is finished (the session is over).
-    func nextEpisode(after episodeUuid: String?) -> BaseEpisode? {
+    ///
+    /// Fork: `excluding` skips further episodes too — e.g. ones being removed from the lineup at
+    /// the same time, so the next episode can be picked BEFORE the removal (once `episodeUuid` is
+    /// gone from the lineup it can no longer anchor the search, which would restart from the top).
+    func nextEpisode(after episodeUuid: String?, excluding: Set<String> = []) -> BaseEpisode? {
         let episodes = orderedEpisodes()
-        let isCandidate: (BaseEpisode) -> Bool = { Self.isPlayable($0) && $0.uuid != episodeUuid }
+        let isCandidate: (BaseEpisode) -> Bool = { Self.isPlayable($0) && $0.uuid != episodeUuid && !excluding.contains($0.uuid) }
         let startIndex = episodeUuid.flatMap { uuid in episodes.firstIndex(where: { $0.uuid == uuid }).map { $0 + 1 } } ?? 0
         if startIndex < episodes.count, let next = episodes[startIndex...].first(where: isCandidate) {
             return next
         }
         return episodes.first(where: isCandidate)
+    }
+
+    /// Fork: where this session picks up when it's resumed — the stored resume point
+    /// (`Settings.playbackSessionLastEpisodeUuid`, only meaningful while this is the active
+    /// pointer) when it's still an unfinished member, else the next unfinished episode after it
+    /// (the first one when there's no usable resume point). `excluding` skips an episode, e.g. the
+    /// one being removed. nil when nothing is left to play.
+    func resumeEpisode(excluding episodeUuid: String? = nil) -> BaseEpisode? {
+        let resumeUuid = Settings.playbackSession == self ? Settings.playbackSessionLastEpisodeUuid : nil
+        if let resumeUuid, resumeUuid != episodeUuid,
+           let resume = orderedEpisodes().first(where: { $0.uuid == resumeUuid }), Self.isPlayable(resume) {
+            return resume
+        }
+        return nextEpisode(after: resumeUuid, excluding: episodeUuid.map { [$0] } ?? [])
     }
 
     func remainingCount(excluding episodeUuid: String?) -> Int {
