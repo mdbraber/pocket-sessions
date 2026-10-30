@@ -50,6 +50,37 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         return PlaybackManager.shared.currentEpisode
     }
 
+    /// Fork: the Up Next playlist entry behind the card — the episode the card SHOWS, which mid-session
+    /// is the queue's own head (position 1), not position 0 (the session's playing episode).
+    var upNextCardPlaylistEpisode: PlaylistEpisode? {
+        upNextCardEpisode.flatMap { DataManager.shared.findPlaylistEpisode(uuid: $0.uuid) }
+    }
+
+    /// Fork: the Up Next playlist entry behind a displayed tail row. Maps through the rows actually
+    /// shown (`filteredLineupTail`), so a live search can't select the wrong queue position.
+    func upNextTailPlaylistEpisode(at row: Int) -> PlaylistEpisode? {
+        filteredLineupTail[safe: row].flatMap { DataManager.shared.findPlaylistEpisode(uuid: $0.uuid) }
+    }
+
+    /// Fork: whether the card on screen is the episode the player is holding for this lineup. Mid-
+    /// session, Up Next's card is the queue's own head; a parked session's card is its resume episode
+    /// while the queue plays — in both, the card is NOT what play/pause or the player acts on.
+    var cardOwnsPlayback: Bool {
+        guard let card = lineupHeadEpisode, card.uuid == PlaybackManager.shared.currentEpisode?.uuid else { return false }
+        return displayedWorld == .session ? browsedSessionOwnsCard : true
+    }
+
+    /// Fork: start the card's episode when it isn't the player's — the same path the card's play button
+    /// takes (session lineup: play and pin to the top; Up Next: standalone queue play).
+    func playCardEpisode(_ episode: BaseEpisode) {
+        if displayedWorld == .session {
+            playSessionEpisodeMovingToTop(episode)
+            return
+        }
+        AnalyticsPlaybackHelper.shared.currentSource = .upNext
+        PlaybackActionHelper.play(episode: episode)
+    }
+
     /// Fork: the session is actually making noise — as opposed to merely holding an
     /// episode on the card (primed by opening the session, or paused mid-episode).
     /// When it isn't sounding the card is just "what's next", which changes what "top of
@@ -70,9 +101,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
     /// Fork: the paused banner's tap — resumes the session at its last-played episode,
     /// falling back to the first remaining one. Same call as the session row-tap resume.
     func resumePausedSession() {
-        guard let session = Settings.playbackSession, Settings.playbackSessionPaused else { return }
-        let remaining = session.remainingEpisodes(excluding: nil)
-        guard let episode = remaining.first(where: { $0.uuid == Settings.playbackSessionLastEpisodeUuid }) ?? remaining.first else { return }
+        guard let session = Settings.playbackSession, Settings.playbackSessionPaused,
+              let episode = SessionListRows.resumeEpisode(of: session) else { return }
         AnalyticsPlaybackHelper.shared.currentSource = .upNext
         PlaybackManager.shared.play(sessionEpisode: episode)
     }
@@ -129,6 +159,9 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             // Pinned current (card) + the reorderable tail.
             return (sessionCurrentEpisode != nil ? 1 : 0) + (sessionEpisodes?.count ?? 0)
         }
+        // Fork: while a session plays, the card is the queue's own head — already one of
+        // `upNextCount()` — so it mustn't be counted a second time.
+        if upNextListOffset == 1 { return PlaybackManager.shared.queue.upNextCount() }
         return (topBlockHasCard ? 1 : 0) + PlaybackManager.shared.queue.upNextCount()
     }
 
@@ -290,7 +323,9 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             // styled EpisodeCell as the tail rows so the screens read identically; only the cell
             // builder differs (session vs queue styling / play routing).
             if displayedWorld == .session, let episode = lineupHeadEpisode {
-                return sessionEpisodeCell(for: episode, active: browsingActiveSession && !activeBoxSuppressed, at: indexPath)
+                // Fork: bordered/active only while this lineup owns playback — a parked session's card
+                // is its resume episode, not what's playing (the queue is).
+                return sessionEpisodeCell(for: episode, active: browsedSessionOwnsCard && !activeBoxSuppressed, isCard: true, at: indexPath)
             }
             if let episode = lineupHeadEpisode {
                 // Active (bordered) only when the queue actually owns playback; while a session plays
@@ -427,7 +462,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
     /// Fork: one row type for the whole session lineup — the active/current episode included. The
     /// active row just gets the accent surface (green session / blue up-next); `populateFrom` already
     /// lights the equalizer and sets the action button to pause for the playing episode.
-    private func sessionEpisodeCell(for episode: BaseEpisode, active: Bool, at indexPath: IndexPath) -> EpisodeCell {
+    private func sessionEpisodeCell(for episode: BaseEpisode, active: Bool, isCard: Bool = false, at indexPath: IndexPath) -> EpisodeCell {
         let cell = upNextTable.dequeueReusableCell(withIdentifier: UpNextViewController.episodeCell, for: indexPath) as! EpisodeCell
         cell.themeOverride = themeOverride
         cell.hidesArtwork = false
@@ -445,7 +480,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         cell.shouldShowSelect = isMultiSelectEnabled
         cell.playlist = browsedPlaybackSession.map { .filter(uuid: $0.uuid) }
         // The pinned card (the active session's current) takes the green world accent; tail rows white.
-        cell.playButtonTintOverride = active ? nowPlayingWorldAccent : AppTheme.colorForStyle(.primaryText01, themeOverride: themeOverride)
+        cell.playButtonTintOverride = (active || isCard) ? nowPlayingWorldAccent : AppTheme.colorForStyle(.primaryText01, themeOverride: themeOverride)
         // The play button moves the episode to the top of the lineup and makes it the active item
         // (see `playSessionEpisodeMovingToTop`) — matching how the queue pins its now-playing.
         cell.onSessionLineupPlay = { [weak self] ep in self?.playSessionEpisodeMovingToTop(ep) }
@@ -454,7 +489,13 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         // Every row here is a session member, so the in-session badge is redundant.
         cell.setSessionIndicator(.none)
         cell.setUnseenIndicator(visible: false)
-        cell.setActiveSurface(accent: active ? nowPlayingWorldAccent : nil, progress: active ? episodeProgressFraction(episode) : 0)
+        if isCard, !activeBoxSuppressed {
+            // Fork: like Up Next's card — the card surface always, the accent BORDER only while this
+            // lineup owns playback.
+            cell.setActiveSurface(accent: nowPlayingWorldAccent, progress: episodeProgressFraction(episode), bordered: active)
+        } else {
+            cell.setActiveSurface(accent: active ? nowPlayingWorldAccent : nil, progress: active ? episodeProgressFraction(episode) : 0)
+        }
         cell.showTick = selectedEpisodesContains(uuid: episode.uuid)
         cell.contentView.alpha = 1
         return cell
@@ -481,7 +522,9 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         // Long-press the play button = switch the now-playing head, inheriting the play state.
         cell.onLineupLongPressPlay = { [weak self] ep in self?.switchLineupEpisodeInheritingPlayState(ep) }
         cell.populateFrom(episode: episode, tintColor: nil)
-        cell.setSessionIndicator(SessionIndicatorState.resolve(episode.uuid, thisSession: sessionMemberUuidsForDisplay))
+        // Fork: Up Next belongs to no session, so nothing here is "in this lineup" — an empty set
+        // makes the badge (and VoiceOver) read "in another lineup", from the one membership source.
+        cell.setSessionIndicator(SessionIndicatorState.resolve(episode.uuid, thisSession: []))
         cell.setUnseenIndicator(visible: false)
         if isCard, !isMultiSelectEnabled, !activeBoxSuppressed {
             // The pinned card always shows its card surface (tint + progress backdrop); the accent
@@ -555,7 +598,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             if !isTopBlockCardRow(indexPath) { return nil }
             // Multi-select: ticking the now-playing card toggles like any queue row.
             if isMultiSelectEnabled, displayedWorld == .upNext,
-               let episode = DataManager.shared.playlistEpisodeAt(index: 0),
+               let episode = upNextCardPlaylistEpisode,
                selectedEpisodesContains(uuid: episode.episodeUuid) {
                 tableView.delegate?.tableView?(tableView, didDeselectRowAt: indexPath)
                 return nil
@@ -587,7 +630,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             return indexPath
         }
 
-        if let episode = DataManager.shared.playlistEpisodeAt(index: indexPath.row + 1 + upNextListOffset) {
+        if let episode = upNextTailPlaylistEpisode(at: indexPath.row) {
             if selectedEpisodesContains(uuid: episode.episodeUuid) {
                 tableView.delegate?.tableView?(tableView, didDeselectRowAt: indexPath)
                 return nil
@@ -644,10 +687,10 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         }
 
         // Fork: the now-playing card in the queue world is a selectable player row during
-        // multi-select — it maps to position 0 of the Up Next playlist.
+        // multi-select — it maps to the episode the card shows (the queue's own head mid-session).
         if isMultiSelectEnabled, tableData[indexPath.section] == .nowPlayingSection,
            isTopBlockCardRow(indexPath), displayedWorld == .upNext {
-            if let episode = DataManager.shared.playlistEpisodeAt(index: 0) {
+            if let episode = upNextCardPlaylistEpisode {
                 if !multiSelectGestureInProgress { selectedEpisodesRemove(uuid: episode.episodeUuid) }
                 if !multiSelectGestureInProgress || !selectedEpisodesContains(uuid: episode.episodeUuid) {
                     selectedPlayListEpisodes.append(episode)
@@ -661,7 +704,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
 
         if isMultiSelectEnabled, tableData[indexPath.section] == .upNextSection {
             // the cell below is optional because cellForRow only returns a cell if it's visible, and we don't need to tick cells that don't exist
-            if let episode = DataManager.shared.playlistEpisodeAt(index: indexPath.row + 1 + upNextListOffset) {
+            if let episode = upNextTailPlaylistEpisode(at: indexPath.row) {
                 if !multiSelectGestureInProgress {
                     // If the episode is already selected move to the end of the array
                     selectedEpisodesRemove(uuid: episode.episodeUuid)
@@ -687,6 +730,17 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
                     return
                 }
                 guard isTopBlockCardRow(indexPath) else { return }
+                // Fork: the card shows an episode the player isn't holding (Up Next's own head while a
+                // session plays, or a parked session's resume episode). Resuming or opening the player
+                // would act on a different episode, so the tap acts on the card's own episode instead.
+                if let cardEpisode = lineupHeadEpisode, !cardOwnsPlayback {
+                    if Settings.playUpNextOnTap {
+                        playCardEpisode(cardEpisode)
+                    } else {
+                        showEpisodeDetailViewController(for: cardEpisode, fromSession: displayedWorld == .session)
+                    }
+                    return
+                }
                 if Settings.playUpNextOnTap, !PlaybackManager.shared.isPlaying {
                     PlaybackManager.shared.play()
                     return
@@ -711,7 +765,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
                     // what makes it the active one.
                     if !browsingActiveSession {
                         if Settings.playUpNextOnTap {
-                            playFromBrowsedSession(episode: episode)
+                            // Fork: same as the row's play button — play it AND pin it to the lineup top.
+                            playSessionEpisodeMovingToTop(episode)
                         } else {
                             showEpisodeDetailViewController(for: episode, fromSession: true)
                         }
@@ -733,9 +788,11 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
                     }
                     // Same tap behavior as queue rows: play directly or show the episode
                     // card, per the "Play Up Next On Tap" setting.
+                    // Fork: the same path as the row's play button, which also writes the episode to the
+                    // lineup top — playing it alone left the card mid-lineup, so the tail below it no
+                    // longer showed what plays next.
                     if Settings.playUpNextOnTap {
-                        AnalyticsPlaybackHelper.shared.currentSource = .upNext
-                        PlaybackManager.shared.play(sessionEpisode: episode)
+                        playSessionEpisodeMovingToTop(episode)
                     } else {
                         showEpisodeDetailViewController(for: episode, fromSession: true)
                     }
@@ -768,9 +825,10 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             }
             return
         }
-        // Fork: the now-playing card (queue world, multi-select) maps to playlist position 0.
+        // Fork: the card (queue world, multi-select) maps to the episode it shows.
         if tableData[indexPath.section] == .nowPlayingSection, isTopBlockCardRow(indexPath), displayedWorld == .upNext {
-            if let episode = DataManager.shared.playlistEpisodeAt(index: 0), let index = selectedPlayListEpisodes.firstIndex(of: episode) {
+            if let episode = upNextCardPlaylistEpisode,
+               let index = selectedPlayListEpisodes.firstIndex(where: { $0.episodeUuid == episode.episodeUuid }) {
                 selectedPlayListEpisodes.remove(at: index)
                 if let cell = upNextTable.cellForRow(at: indexPath) as? EpisodeCell {
                     cell.showTick = false
@@ -779,7 +837,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             return
         }
         guard tableData[indexPath.section] == .upNextSection else { return }
-        if let episode = DataManager.shared.playlistEpisodeAt(index: indexPath.row + 1 + upNextListOffset), let index = selectedPlayListEpisodes.firstIndex(of: episode) {
+        if let episode = upNextTailPlaylistEpisode(at: indexPath.row),
+           let index = selectedPlayListEpisodes.firstIndex(where: { $0.episodeUuid == episode.episodeUuid }) {
             selectedPlayListEpisodes.remove(at: index)
             if let cell = upNextTable.cellForRow(at: indexPath) as? EpisodeCell {
                 cell.showTick = false
@@ -1024,18 +1083,6 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         tableData = sections
     }
 
-    /// Fork: uuids across every session store — drives the green in-a-session
-    /// indicator on queue rows. Refreshed per table reload, not per row.
-    private static var cachedSessionMemberUuids: Set<String> = []
-
-    func refreshSessionMembership() {
-        // One grouped query for the union of every session's lineup — not one `positionedEpisodeUuids`
-        // DB query per session on every reload.
-        Self.cachedSessionMemberUuids = SessionFeederEngine.allStoreMemberUuids()
-    }
-
-    var sessionMemberUuidsForDisplay: Set<String> { Self.cachedSessionMemberUuids }
-
     @objc func reloadTable() {
         reloadScheduled = false // any pending coalesced reload is subsumed by this immediate one
         // Fork: reorder uses UIKit drag-and-drop (long-press to lift). (UITableView has no
@@ -1044,7 +1091,6 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         // In either explicit reorder mode the grips take over, and drag has to stand down or the
         // drag session intercepts the grip's own moveRowAt.
         upNextTable.dragInteractionEnabled = !lineupReorderMode && !sessionListReorderMode
-        refreshSessionMembership()
         refreshSessionState()
         refreshSections()
         // Fork: the tab is always "Queue" (set on the tab bar item itself). The session list is
@@ -1155,7 +1201,10 @@ extension UpNextViewController: UITableViewDragDelegate, UITableViewDropDelegate
             // Fork (Model B): the SESSION lineup's current is PINNED. So is Up Next's card while a
             // session plays — it's the queue's own head, kept out of the reorder (offset == 1). The
             // queue's now-playing card stays draggable when the queue owns playback. Never search/info.
-            return isTopBlockCardRow(indexPath) && topBlockHasCard && displayedWorld != .session && upNextListOffset == 0
+            // Fork: `queueOwnsCard`, not just offset 0 — a session episode shared into Up Next also
+            // heads the card at offset 0, and dragging it would move the playing session episode out
+            // of queue slot 0.
+            return isTopBlockCardRow(indexPath) && topBlockHasCard && displayedWorld == .upNext && queueOwnsCard
         case .sessionSection:
             if showingSessionList {
                 guard !isSessionSearchRow(indexPath), let listIndex = sessionListIndex(forTableRow: indexPath.row) else { return false }
@@ -1309,7 +1358,7 @@ extension UpNextViewController: UITableViewDragDelegate, UITableViewDropDelegate
         }
         // The queue card dragged down into its list (session card is pinned).
         if sourceSection == .nowPlayingSection {
-            if displayedWorld == .upNext {
+            if displayedWorld == .upNext, queueOwnsCard {
                 PlaybackManager.shared.queue.moveEpisode(from: -1, to: dest.row)
                 reloadTable()
             }

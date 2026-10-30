@@ -223,6 +223,9 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// Set while a coalesced `reloadTable()` is queued for the next runloop turn (see `setNeedsReload`).
     var reloadScheduled = false
 
+    /// Fork: set while a coalesced SessionStore.changed repaint is queued (see `sessionStoreDidChange`).
+    var sessionStoreRepaintScheduled = false
+
     /// True while a drag is in progress — the active (playing) row drops its accent box for the
     /// duration so the list reads uniform while reordering. Cleared in `dragSessionDidEnd`.
     var activeBoxSuppressed = false
@@ -1262,8 +1265,16 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
                   tableData[safe: indexPath.section] == .sessionSection,
                   let listIndex = sessionListIndex(forTableRow: indexPath.row),
                   let row = sessionListRows[safe: listIndex], !row.isGroupHeading else { continue }
+            // Fork: refresh EVERYTHING cellForRowAt derives from the row — the long-press handler kept
+            // the old row, so it acted on whichever session used to sit here.
+            let placement = sessionPlacement(at: listIndex)
             cell.onPlayTapped = { [weak self] in self?.playSessionLane(row) }
-            cell.populate(from: row, placement: sessionPlacement(at: listIndex), reordering: sessionListReorderMode)
+            cell.onPlayLongPressed = { [weak self] in self?.makeSessionCurrentInheritingPlayState(row) }
+            cell.upNextInSessionList = Settings.upNextInSessionList
+            cell.isTopSession = placement == .current
+            cell.populate(from: row, placement: placement, reordering: sessionListReorderMode)
+            cell.setActiveBoxSuppressed(activeBoxSuppressed)
+            cell.showsReorderControl = sessionListReorderMode && placement == .pool
         }
         updateStickyChrome()
         updateNavBarButtons()
@@ -1886,6 +1897,28 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         NotificationCenter.default.addObserver(self, selector: #selector(sessionStateDidChange), name: Constants.Notifications.playlistChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sessionPlaybackProgressed), name: Constants.Notifications.playbackProgress, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sessionBrowsePresetsChanged), name: FilterPresetStore.changed, object: nil)
+        // Fork: sessions created/deleted, remote sync upserts/deletes, last-played stamps (sort and
+        // grouping) and saved sort/group changes all land here.
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionStoreDidChange), name: SessionStore.changed, object: nil)
+    }
+
+    /// Fork: SessionStore changes, coalesced into one rebuild per runloop turn. The session list goes
+    /// through `sessionPlayStateChanged`, which repaints in place when only order/state moved (a
+    /// last-played stamp on every play) and reloads fully when sessions came or went. A drag in
+    /// flight is left alone; its end reloads anyway.
+    @objc private func sessionStoreDidChange() {
+        guard !sessionStoreRepaintScheduled else { return }
+        sessionStoreRepaintScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sessionStoreRepaintScheduled = false
+            guard !self.activeBoxSuppressed else { return }
+            if self.showingSessionList {
+                self.sessionPlayStateChanged()
+            } else {
+                self.setNeedsReload()
+            }
+        }
     }
 
     // MARK: - Session chooser controls (fork)
@@ -2014,7 +2047,10 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         reordered.insert(moved, at: min(max(0, to), reordered.count))
         guard sessionListIsArranged else {
             sessionListRows = reordered
-            SessionStore.shared.reorderSessions(reordered.map(\.sessionUuid))
+            // Fork: a search hides sessions, so merge the visible move into the full order — writing
+            // only the shown rows' positions collided with the hidden sessions' own.
+            let shown = reordered.filter { !$0.isGroupHeading }.map(\.sessionUuid)
+            SessionStore.shared.reorderSessions(SessionListRows.mergingVisibleOrder(shown, into: lastSessionSource.map(\.sessionUuid)))
             return
         }
         // A hand move on a sorted or grouped list: the list becomes Manual exactly as it now stands.
@@ -2076,6 +2112,39 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         var updated = sessionEpisodes
         updated.remove(at: fromRow)
         updated.insert(moved, at: toRow)
+        self.sessionEpisodes = updated
+    }
+
+    /// Fork: "Move to Top" on a lineup tail row — the episode is placed directly AFTER the pinned card
+    /// in the lineup order, so it is what plays next (`nextEpisode(after: card)`). Moving it to the
+    /// first tail row's slot put it above the card whenever the card sat mid-lineup, so it would only
+    /// play after the lineup wrapped. Without a card (a browsed, non-active session) the top of the
+    /// tail is the top of the lineup.
+    func moveSessionEpisodeToPlayNext(fromRow: Int) {
+        guard browsingActiveSession, let card = sessionCurrentEpisode,
+              let sessionEpisodes, fromRow < sessionEpisodes.count,
+              let (session, playlist) = sessionPlaylistPreparedForReorder() else {
+            moveSessionEpisode(fromRow: fromRow, toRow: 0)
+            return
+        }
+        LineupSort.switchToManual(browsedSession)
+        let moved = sessionEpisodes[fromRow]
+        let ordered = session.orderedEpisodes()
+        guard let cardIndex = ordered.firstIndex(where: { $0.uuid == card.uuid }),
+              let movedIndex = ordered.firstIndex(where: { $0.uuid == moved.uuid }) else { return }
+        // `moveEpisode` takes the FINAL index: an episode above the card shifts the card up one when
+        // it's lifted out, so it lands at the card's old index; one below lands just after the card.
+        let targetIndex = movedIndex < cardIndex ? cardIndex : cardIndex + 1
+        if targetIndex != movedIndex {
+            DataManager.shared.moveEpisode(moved.uuid, in: playlist, to: targetIndex)
+            Self.mirrorOrderIntoSmartFeeder(episodeUuid: moved.uuid, storePlaylist: playlist, to: targetIndex)
+            DispatchQueue.main.async {
+                NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: playlist)
+            }
+        }
+        var updated = sessionEpisodes
+        updated.remove(at: fromRow)
+        updated.insert(moved, at: 0)
         self.sessionEpisodes = updated
     }
 
@@ -2301,7 +2370,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
                 // The card is the episode the session resumes (and is playing), the same one the
                 // chooser row and resume use — not merely the lineup's first row, which an insert
                 // or another device's reorder can put above it.
-                let current = remaining.first { $0.uuid == Settings.playbackSessionLastEpisodeUuid } ?? remaining.first
+                let current = SessionListRows.resumeEpisode(in: remaining, lastPlayedUuid: Settings.playbackSessionLastEpisodeUuid)
                 sessionCurrentEpisode = current
                 sessionEpisodes = remaining.filter { $0.uuid != current?.uuid }
             } else {
@@ -2894,7 +2963,11 @@ extension UpNextViewController {
     /// Fork: Remove from Session on session rows targets the lineup on screen — the
     /// browsed session (which is the active one whenever nothing else is being browsed).
     func multiSelectCurrentSession() -> Session? {
-        browsedSession
+        // Fork: only a session lineup ON SCREEN is "current". `browsedSession` falls back to the active
+        // session, so from Up Next it made "current only" mode remove from whatever happened to be
+        // playing without asking — the same guard the swipe path's `preferred` uses.
+        guard displayedWorld == .session, !showingSessionList else { return nil }
+        return browsedSession
     }
 }
 
