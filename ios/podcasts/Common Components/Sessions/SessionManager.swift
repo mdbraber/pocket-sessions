@@ -365,6 +365,11 @@ class SessionManager {
 
     /// Deletes the session, its store playlist, and (for rule sessions) its feeder playlist.
     func deleteSession(_ session: Session) {
+        // Fork: deleting the active session ends its playback first (handing over to Up Next), so the
+        // pointer can't keep advancing through a playlist that no longer exists.
+        if let storeUuid = session.storePlaylistUuid, Settings.playbackSession?.uuid == storeUuid {
+            PlaybackManager.shared.endPlaybackSession()
+        }
         if let storeUuid = session.storePlaylistUuid, let store = DataManager.shared.findPlaylist(uuid: storeUuid) {
             PlaylistManager.delete(playlist: store, fireEvent: false)
         }

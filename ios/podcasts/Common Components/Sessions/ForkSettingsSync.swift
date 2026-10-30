@@ -143,6 +143,7 @@ final class ForkSettingsSync {
         applyingRemote = true
         var applied = false
         var foldersChanged = false
+        var pointerChanged = false
         for key in synced {
             // The device actively playing a session owns its now-playing framing: don't let a
             // remote pointer change — another device that merely adopted the session, or cleared
@@ -163,7 +164,13 @@ final class ForkSettingsSync {
                 UserDefaults.standard.removeObject(forKey: key)
             }
             applied = true
+            if Self.pointerKeys.contains(key) { pointerChanged = true }
             if key == "SJPlaylistFolders" || key == "SJPlaylistFolderMembership" { foldersChanged = true }
+        }
+        // Fork: re-apply the adopted pointer through its setter, so the local-only state tied to the
+        // old pointer (paused flag, resume point) resets like any other pointer change.
+        if pointerChanged {
+            Settings.playbackSession = Settings.playbackSession
         }
         applyingRemote = false
 
