@@ -194,8 +194,25 @@ final class SessionServerSync {
                 && (episodeUuid.isEmpty || PlaybackManager.shared.currentEpisode?.uuid == episodeUuid)
             guard !alreadyFramed else { return }
             PlaybackManager.shared.startPlaybackSession(session, autoPlay: false)
+            self.primeLeaderEpisode(episodeUuid, in: session)
             FileLog.shared.addMessage("SessionServerSync: adopted playback pointer \(typeRaw)/\(uuid) (leader episode \(episodeUuid))")
         }
+    }
+
+    /// Fork: following means landing on the episode the LEADER is playing, not the lineup head that
+    /// `startPlaybackSession` primes. When that episode is a playable member of the session (and the
+    /// session actually started), re-prime it in place, without audio. Otherwise the head stays.
+    ///
+    /// Primed as a resume-from-paused (`playbackSessionPaused` set first) so `play(sessionEpisode:)`
+    /// treats it as a fresh pick: the head it replaces isn't an "interrupted" episode to be moved
+    /// to the top of the lineup's order (a synced reorder nobody asked for).
+    private func primeLeaderEpisode(_ episodeUuid: String, in session: PlaybackSession) {
+        guard !episodeUuid.isEmpty, Settings.playbackSession == session,
+              PlaybackManager.shared.currentEpisode?.uuid != episodeUuid,
+              let leader = session.orderedEpisodes().first(where: { $0.uuid == episodeUuid }),
+              PlaybackSession.isPlayable(leader) else { return }
+        Settings.playbackSessionPaused = true
+        PlaybackManager.shared.play(sessionEpisode: leader, autoPlay: false)
     }
 
     @objc private func podcastUpdated() {
@@ -404,15 +421,30 @@ final class SessionServerSync {
 
         let sent = (pendingSessions, pendingPresets, pendingOffered, ledgerDirty)
         pendingSessions = [:]; pendingPresets = [:]; pendingOffered = [:]; ledgerDirty = false
+        let sentStamps = sent.0.compactMapValues { ($0["updatedAt"] as? Int64) }
+        inFlightSessionStamps.merge(sentStamps) { max($0, $1) }
 
         request(path: "/session/v1/changes", method: "POST", body: body) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 // Converge: fetch from our cursor so anything that landed meanwhile
-                // (other devices) applies too; our own echo is idempotent.
-                self.fetch(completion: completion)
+                // (other devices) applies too; our own echo is idempotent. That fetch is issued
+                // after the upload landed, so once it has applied the sent records are no longer
+                // in flight.
+                self.fetch { [weak self] ok in
+                    self?.queue.async {
+                        guard let self else { return }
+                        for (uuid, stamp) in sentStamps where self.inFlightSessionStamps[uuid] == stamp {
+                            self.inFlightSessionStamps[uuid] = nil
+                        }
+                    }
+                    completion?(ok)
+                }
             case .failure(let error):
+                for (uuid, stamp) in sentStamps where self.inFlightSessionStamps[uuid] == stamp {
+                    self.inFlightSessionStamps[uuid] = nil
+                }
                 FileLog.shared.addMessage("SessionServerSync: upload failed (\(error.localizedDescription)) — requeued")
                 // Re-merge what we tried to send under anything newer that arrived since.
                 self.pendingSessions.merge(sent.0) { newer, _ in newer }
@@ -427,16 +459,47 @@ final class SessionServerSync {
 
     // MARK: - Server → local
 
+    /// Fork: fetches are serialized. The 20 s poll, become-active, pushes and the post-upload fetch
+    /// all share one cursor; run concurrently, an older response could apply after a newer one (and
+    /// rewind the cursor). A fetch requested while one is in flight runs once, right after it.
+    private var fetchInFlight = false
+    private var fetchRequestedAgain = false
+    private var waitingFetchCompletions: [(Bool) -> Void] = []
+
+    /// Session uploads sent but not yet confirmed by a fetch issued after them, by uuid → the
+    /// `updatedAt` we sent. A fetch already in flight when the upload went out can still deliver
+    /// the older server copy; these count as pending local changes until then.
+    private var inFlightSessionStamps: [String: Int64] = [:]
+
+    /// Must be called on `queue`.
     func fetch(completion: ((Bool) -> Void)? = nil) {
+        if fetchInFlight {
+            fetchRequestedAgain = true
+            if let completion { waitingFetchCompletions.append(completion) }
+            return
+        }
+        fetchInFlight = true
         let since = UserDefaults.standard.integer(forKey: cursorKey)
         request(path: "/session/v1/changes?since=\(since)", method: "GET", body: nil) { [weak self] result in
-            guard let self, case .success(let data) = result,
-                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                DispatchQueue.main.async { completion?(false) }
-                return
+            guard let self else { return }
+            var succeeded = false
+            if case .success(let data) = result,
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                self.apply(dict)
+                succeeded = true
+                if !SessionStore.shared.remoteSyncSettled {
+                    SessionStore.shared.markRemoteSyncSettled()
+                    SessionManager.shared.adoptManualPlaylistsSoon()
+                }
             }
-            self.apply(dict)
-            DispatchQueue.main.async { completion?(true) }
+            self.fetchInFlight = false
+            DispatchQueue.main.async { completion?(succeeded) }
+            if self.fetchRequestedAgain {
+                self.fetchRequestedAgain = false
+                let waiting = self.waitingFetchCompletions
+                self.waitingFetchCompletions = []
+                self.fetch { ok in waiting.forEach { $0(ok) } }
+            }
         }
     }
 
@@ -533,22 +596,47 @@ final class SessionServerSync {
                 // timestamp — an explicit Download is a request for the server's state, not a
                 // catch-up.
                 UserDefaults.standard.removeObject(forKey: self.playbackAppliedAtKey)
-                self.apply(dict)
+                self.apply(dict, serverWins: true)
                 DispatchQueue.main.async { completion?(true) }
             }
         }
     }
 
-    private func apply(_ dict: [String: Any]) {
+    /// `serverWins` (the explicit "Download" replace): remote copies overwrite outright, no merge.
+    private func apply(_ dict: [String: Any], serverWins: Bool = false) {
         let sessionRecords = dict["sessions"] as? [[String: Any]] ?? []
+        var mergedBack = false
         for record in sessionRecords {
             guard let uuid = record["uuid"] as? String else { continue }
-            if record["deleted"] as? Bool == true {
+            let remoteStamp = (record["updatedAt"] as? NSNumber)?.int64Value ?? 0
+            // Fork: this device's own change to the record, still waiting to upload or uploaded but
+            // not yet confirmed by a later fetch — the server copy here may predate it.
+            let localStamp = (pendingSessions[uuid]?["updatedAt"] as? Int64) ?? inFlightSessionStamps[uuid]
+            if serverWins {
+                if record["deleted"] as? Bool == true {
+                    SessionStore.shared.applyRemoteDelete(sessionUuid: uuid)
+                } else if let session: Session = Self.decode(record["payload"]) {
+                    SessionStore.shared.applyRemoteUpsert(session)
+                }
+            } else if record["deleted"] as? Bool == true {
+                // A newer local re-creation (e.g. the same canonical session minted again after an
+                // older delete elsewhere) outlives the tombstone; its upload wins on the server too.
+                if let localStamp, localStamp > remoteStamp { continue }
+                pendingSessions[uuid] = nil
                 SessionStore.shared.applyRemoteDelete(sessionUuid: uuid)
             } else if let session: Session = Self.decode(record["payload"]) {
-                SessionStore.shared.applyRemoteUpsert(session)
+                // Fork: field-wise merge (see `Session.merging`), so neither an unsent local edit nor
+                // another device's newer pins/settings are reverted by a stale whole-record copy.
+                let hasPending = localStamp.map { $0 >= remoteStamp } ?? false
+                if let stored = SessionStore.shared.applyRemoteMerge(session, localHasPendingChange: hasPending),
+                   stored != session, pendingSessions[uuid] == nil, let payload = Self.jsonObject(stored) {
+                    // We hold something the server copy lacks — send it back so the server converges.
+                    pendingSessions[uuid] = ["uuid": uuid, "updatedAt": Self.nowMs(), "payload": payload]
+                    mergedBack = true
+                }
             }
         }
+        if mergedBack { scheduleFlush() }
         // Two devices that diverged before ever sharing a server each hold their own record
         // for "the same" session (same podcast/lens, different uuid) — merge them now, with a
         // deterministic winner so every device converges without coordination.

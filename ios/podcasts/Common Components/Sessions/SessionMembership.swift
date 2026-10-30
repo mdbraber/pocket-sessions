@@ -18,10 +18,13 @@ final class SessionMembership {
 
     private init() {
         let center = NotificationCenter.default
-        // Any of these can change which episodes sit in a session store.
+        // Any of these can change which episodes sit in a session store. Fork: SessionStore.changed
+        // too — a session arriving or leaving (remote applies post nothing else) changes which
+        // stores count.
         for name in [Constants.Notifications.playlistChanged,
                      Constants.Notifications.manyEpisodesChanged,
-                     ServerNotifications.syncCompleted] {
+                     ServerNotifications.syncCompleted,
+                     SessionStore.changed] {
             center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 self?.invalidate()
             }

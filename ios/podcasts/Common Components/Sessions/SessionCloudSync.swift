@@ -211,9 +211,17 @@ final class SessionCloudSync {
         let parts = recordID.recordName.split(separator: "|", maxSplits: 2).map(String.init)
         switch parts.first {
         case "session":
-            guard parts.count == 2, let session = sessionsByUuid[parts[1]],
-                  let payload = try? JSONEncoder().encode(session) else { return nil }
+            guard parts.count == 2, var session = sessionsByUuid[parts[1]] else { return nil }
             let record = baseRecord(for: recordID, type: "ForkSession")
+            // Fork: merge with what the server holds (the conflict-retry path hands us exactly that
+            // record) instead of blindly re-saving our copy on top: a newer edit made elsewhere keeps
+            // its fields, and the merged value becomes ours too. Like the seen-ledger's union below.
+            if let serverData = record["payload"] as? Data,
+               let serverSession = try? JSONDecoder().decode(Session.self, from: serverData),
+               let merged = SessionStore.shared.applyRemoteMerge(serverSession, localHasPendingChange: true, onlyIfPresent: true) {
+                session = merged
+            }
+            guard let payload = try? JSONEncoder().encode(session) else { return nil }
             record["payload"] = payload as NSData
             return record
         case "offered":
@@ -265,7 +273,15 @@ final class SessionCloudSync {
         if parts.first == "session",
            let payload = record["payload"] as? Data,
            let session = try? JSONDecoder().decode(Session.self, from: payload) {
-            SessionStore.shared.applyRemoteUpsert(session)
+            // Fork: merge field-wise instead of overwriting — a local edit that hasn't uploaded yet
+            // (still a pending save) must survive the fetch of the older server copy, or the send
+            // would re-read and upload the reverted value. When we end up holding something the
+            // server lacks (our newer edit, a later lastUsed), queue it so the server converges.
+            let pending = engine?.state.pendingRecordZoneChanges.contains(.saveRecord(record.recordID)) ?? false
+            if let stored = SessionStore.shared.applyRemoteMerge(session, localHasPendingChange: pending),
+               stored != session, !pending {
+                engine?.state.add(pendingRecordZoneChanges: [.saveRecord(record.recordID)])
+            }
         }
 
         if parts.first == "offered", parts.count == 2 {
@@ -341,6 +357,19 @@ extension SessionCloudSync: CKSyncEngineDelegate {
             }
             for deletion in changes.deletions {
                 applyDeletion(recordID: deletion.recordID)
+            }
+            // Fork: same as the server path — fold duplicate records (two devices' records for one
+            // identity, or another device's store adopted here as a manual session) into one.
+            let touchedSessions = changes.modifications.contains { $0.record.recordID.recordName.hasPrefix("session|") }
+                || changes.deletions.contains { $0.recordID.recordName.hasPrefix("session|") }
+            if touchedSessions {
+                SessionManager.shared.dedupeSessionsByIdentity()
+            }
+        case .didFetchChanges:
+            // Fork: the first completed fetch since launch — manual-playlist adoption may proceed.
+            if !SessionStore.shared.remoteSyncSettled {
+                SessionStore.shared.markRemoteSyncSettled()
+                SessionManager.shared.adoptManualPlaylistsSoon()
             }
         case .sentRecordZoneChanges(let sent):
             rememberServerRecords(sent.savedRecords)

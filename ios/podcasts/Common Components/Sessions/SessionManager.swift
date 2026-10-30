@@ -179,7 +179,16 @@ class SessionManager {
 
     /// Guards `reconcileStoreToFeeder` from re-entering when its own store edits post
     /// `playlistChanged`.
-    private var isReconcilingFeeder = false
+    ///
+    /// Fork: lock-backed, so a read on one thread can't race a write on another (it was a plain Bool
+    /// touched from main and the folder-rules utility queue). The reconcile paths that use it as a
+    /// test-and-set all run on main; `refreshFolderRules` now hops there too.
+    private var isReconcilingFeeder: Bool {
+        get { reconcilingFeederLock.withLock { reconcilingFeeder } }
+        set { reconcilingFeederLock.withLock { reconcilingFeeder = newValue } }
+    }
+    private let reconcilingFeederLock = NSLock()
+    private var reconcilingFeeder = false
 
     @objc private func feederSmartPlaylistChanged(_ notification: Notification) {
         guard !isReconcilingFeeder,
@@ -392,15 +401,20 @@ class SessionManager {
     /// picks the same survivor; the loser's lineup and pins fold into the winner, and the loser
     /// dies through the NORMAL delete path — its tombstone and store-playlist deletion sync
     /// onward and converge the other devices too.
+    ///
+    /// Fork: a loser is only deleted once its members are actually in the winner's store. While the
+    /// winner's store (or the loser's) hasn't arrived through Pocket Casts' sync yet the merge waits
+    /// for a later run instead — deleting then used to drop the loser's lineup everywhere.
     @discardableResult
     func dedupeSessionsByIdentity() -> Int {
+        var removed = mergeSessionsSharingAStore()
+
         var groups: [String: [Session]] = [:]
         for session in SessionStore.shared.sessions where session.uuid != SessionStore.globalInboxUuid {
             let key = session.feeder.identityKey ?? "store:\(session.storePlaylistUuid ?? session.uuid)"
             groups[key, default: []].append(session)
         }
 
-        var removed = 0
         for group in groups.values where group.count > 1 {
             // The canonical (deterministic) uuid wins outright when present; otherwise the
             // lowest uuid — either rule is computable on every device without coordination.
@@ -415,6 +429,11 @@ class SessionManager {
                 return a.uuid < b.uuid
             }
             guard let winner = sorted.first else { continue }
+            // The winner's store hasn't synced in yet: there is nowhere to move the losers' lineups.
+            guard let winnerStore = store(for: winner), !winnerStore.wasDeleted else {
+                FileLog.shared.addMessage("SessionManager: deferring a duplicate-session merge until \(winner.uuid)'s store arrives")
+                continue
+            }
             for loser in sorted.dropFirst() {
                 // Two records over the SAME store (a manual playlist adopted on two devices): the
                 // store is the winner's too — drop only the loser's record, never the playlist.
@@ -423,10 +442,21 @@ class SessionManager {
                     removed += 1
                     continue
                 }
-                if let loserStore = store(for: loser) {
+                let loserStore = store(for: loser)
+                // The loser names a store we haven't seen yet: its members can't be moved, so its
+                // deletion (and the store's, which deleteSession would take along) waits too.
+                if loser.storePlaylistUuid != nil, loserStore == nil, !playlistAbsenceIsConclusive { continue }
+                if let loserStore, !loserStore.wasDeleted {
                     let winnerMembers = Set(SessionFeederEngine.storeMemberUuids(for: winner))
                     let toMove = DataManager.shared.positionedEpisodeUuids(for: loserStore).filter { !winnerMembers.contains($0) }
-                    if !toMove.isEmpty { addToLineup(episodeUuids: toMove, session: winner) }
+                    if !toMove.isEmpty {
+                        addToLineup(episodeUuids: toMove, session: winner)
+                        guard movedIntoLineup(toMove, of: winner) else {
+                            FileLog.shared.addMessage("SessionManager: keeping duplicate session \(loser.uuid), its lineup didn't fully move")
+                            continue
+                        }
+                    }
+                    repointPlaybackSession(fromStore: loserStore.uuid, toStore: winnerStore.uuid)
                 }
                 if !loser.pinnedEpisodeUuids.isEmpty {
                     SessionStore.shared.mutateSession(winner) { updated in
@@ -442,6 +472,92 @@ class SessionManager {
         }
         return removed
     }
+
+    /// Fork: merges records that name the SAME store playlist under different identities — in
+    /// practice another device's session store that Pocket Casts' playlist sync delivered before its
+    /// session record, and that `adoptManualPlaylists` therefore took for a plain manual playlist.
+    /// The identity-keyed grouping above puts `podcast:X` and the adopted `.none` record in different
+    /// groups, so they never merged and `session(forStore:)` could answer with the wrong one. The
+    /// real (feeder-bearing) record wins; pins are unioned; the lineup is the one shared store, so
+    /// only the loser's record goes — never the playlist. Deterministic, so every device agrees.
+    private func mergeSessionsSharingAStore() -> Int {
+        var byStore: [String: [Session]] = [:]
+        for session in SessionStore.shared.sessions where session.uuid != SessionStore.globalInboxUuid {
+            guard let store = session.storePlaylistUuid else { continue }
+            byStore[store, default: []].append(session)
+        }
+        var removed = 0
+        for (store, group) in byStore where group.count > 1 {
+            let manualCanonical = SessionFeeder.canonicalManualSessionUuid(storePlaylistUuid: store)
+            func rank(_ s: Session) -> (Int, Int, String) {
+                let isCanonical = s.uuid == (s.feeder.canonicalSessionUuid ?? manualCanonical)
+                return (s.feeder == .none ? 1 : 0, isCanonical ? 0 : 1, s.uuid)
+            }
+            let sorted = group.sorted { rank($0) < rank($1) }
+            guard let winner = sorted.first else { continue }
+            // Two different real feeders over one store isn't this case — leave such a pair alone
+            // rather than silently dropping one of them.
+            let losers = sorted.dropFirst().filter { $0.feeder == .none || $0.feeder.identityKey == winner.feeder.identityKey }
+            guard !losers.isEmpty else { continue }
+            let loserPins = losers.flatMap(\.pinnedEpisodeUuids)
+            if !loserPins.isEmpty {
+                SessionStore.shared.mutateExistingSession(uuid: winner.uuid) { updated in
+                    for pin in loserPins where !updated.pinnedEpisodeUuids.contains(pin) {
+                        updated.pinnedEpisodeUuids.append(pin)
+                    }
+                }
+            }
+            for loser in losers {
+                SessionStore.shared.delete(sessionUuid: loser.uuid)
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// Whether every one of `episodeUuids` now sits in `session`'s lineup — allowing for the ones the
+    /// podcast's "Episodes per session" limit trimmed straight back out.
+    private func movedIntoLineup(_ episodeUuids: [String], of session: Session) -> Bool {
+        let members = Set(SessionFeederEngine.storeMemberUuids(for: session))
+        return episodeUuids.allSatisfy { uuid in
+            if members.contains(uuid) { return true }
+            guard let podcastUuid = DataManager.shared.findEpisode(uuid: uuid)?.podcastUuid else { return false }
+            return Settings.sessionEpisodeLimit(podcastUuid: podcastUuid) > 0
+        }
+    }
+
+    /// A merged-away store that was the ACTIVE session hands the pointer to the survivor's store,
+    /// through the normal setter (so PlaybackManager and the UI hear about it).
+    private func repointPlaybackSession(fromStore oldStore: String, toStore newStore: String) {
+        let old = PlaybackSession(type: .playlist, uuid: oldStore)
+        let new = PlaybackSession(type: .playlist, uuid: newStore)
+        let repoint = {
+            guard Settings.playbackSession == old else { return }
+            FileLog.shared.addMessage("SessionManager: the active session was merged into \(newStore), following it")
+            Settings.playbackSession = new
+        }
+        if Thread.isMainThread { repoint() } else { DispatchQueue.main.async(execute: repoint) }
+    }
+
+    // MARK: - Fork: Pocket Casts playlist sync readiness
+
+    /// Whether a playlist missing locally can be taken as gone, rather than not synced in yet: only
+    /// once Pocket Casts' own sync has completed since launch, or when nothing could ever deliver it
+    /// (signed out of Pocket Casts, with no session sync running either).
+    private var playlistAbsenceIsConclusive: Bool {
+        if pocketCastsSyncTracker.hasCompleted { return true }
+        return !SyncManager.isUserLoggedIn() && SessionServerSync.shared == nil && SessionCloudSync.shared == nil
+    }
+
+    /// Created with the manager (at launch, before the first sync): the first completed Pocket Casts
+    /// sync re-runs `healSessions`, which defers everything "not found yet" until then.
+    private let pocketCastsSyncTracker: PocketCastsSyncTracker = {
+        let tracker = PocketCastsSyncTracker()
+        tracker.onFirstCompletion = {
+            DispatchQueue.global(qos: .utility).async { SessionManager.shared.healSessions() }
+        }
+        return tracker
+    }()
 
     /// Fork: deletes sessions belonging to podcasts you no longer follow AND that hold
     /// nothing — leftovers from before sessions were gated to subscribed podcasts (an
@@ -494,7 +610,8 @@ class SessionManager {
                 lineupSort: session.lineupSort,
                 lineupGroupBy: session.lineupGroupBy,
                 lineupGroupReversed: session.lineupGroupReversed,
-                manualLineupOrder: session.manualLineupOrder
+                manualLineupOrder: session.manualLineupOrder,
+                editedAt: session.editedAt
             )
             SessionStore.shared.upsert(rekeyed)
             SessionStore.shared.delete(sessionUuid: session.uuid)
@@ -1072,10 +1189,16 @@ class SessionManager {
             sessions + podcastsWithoutSessions.compactMap { findOrCreateSession(forPodcast: $0) }
         }
 
+        // Fork: an "Episodes per session" limit makes addToLineup trim, and a trim that drops the
+        // playing episode goes through PlaybackManager — a main-thread API. Only then does the add
+        // run on main; otherwise it stays off it.
+        let mayTrim = episodes.contains { Settings.sessionEpisodeLimit(podcastUuid: $0.podcastUuid) > 0 }
+
         func add(to targets: [Session]) {
             // Store mutations are DB-heavy for long selections — off the main thread,
             // with the completion back on it.
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let addQueue: DispatchQueue = mayTrim ? .main : .global(qos: .userInitiated)
+            addQueue.async { [weak self] in
                 guard let self else { return }
                 var landed = [Session]()
                 for session in targets {
@@ -1089,11 +1212,12 @@ class SessionManager {
                     self.addToLineup(episodeUuids: uuids, session: session, pinning: true)
                     landed.append(session)
                 }
-                // Linked adds: one mirrored hop into the queue when enabled.
-                if !landed.isEmpty {
-                    SessionLinking.mirrorSessionAdd(episodeUuids: episodeUuids)
-                }
                 DispatchQueue.main.async {
+                    // Linked adds: one mirrored hop into the queue when enabled. Fork: on main —
+                    // it edits Up Next through PlaybackManager.
+                    if !landed.isEmpty {
+                        SessionLinking.mirrorSessionAdd(episodeUuids: episodeUuids)
+                    }
                     onAdded?(landed)
                 }
             }
@@ -1340,9 +1464,23 @@ class SessionManager {
     /// sync, and whenever playlists change, so a new or synced-in manual playlist joins too.
     /// The session uuid is derived from the playlist, so devices adopting the same playlist
     /// converge on one record.
+    ///
+    /// Fork: two kinds of playlist are NOT plain manual playlists, and adopting them did damage:
+    /// - another device's session store that Pocket Casts' sync delivered before the session record.
+    ///   So adoption waits for the session sync's first fetch since launch (bounded by a grace
+    ///   period, so an offline launch still adopts), and `dedupeSessionsByIdentity` folds any
+    ///   adoption that still races in back into the real record.
+    /// - the surviving store of a session deleted here or elsewhere (`isStoreTombstoned`): adopting
+    ///   it would resurrect the deleted session on every device.
     func adoptManualPlaylists() {
+        if adoptionWaitsForSessionSync {
+            scheduleAdoptionAfterSyncGrace()
+            return
+        }
         let storeUuids = Set(SessionStore.shared.sessions.compactMap(\.storePlaylistUuid))
-        let unadopted = DataManager.shared.allManualPlaylists(includeDeleted: false).filter { !storeUuids.contains($0.uuid) }
+        let unadopted = DataManager.shared.allManualPlaylists(includeDeleted: false).filter {
+            !storeUuids.contains($0.uuid) && !SessionStore.shared.isStoreTombstoned($0.uuid)
+        }
         guard !unadopted.isEmpty else { return }
         for playlist in unadopted {
             SessionStore.shared.upsert(Self.manualSession(for: playlist))
@@ -1351,10 +1489,34 @@ class SessionManager {
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged)
     }
 
+    private let launchedAt = Date()
+    private static let adoptionSyncGrace: TimeInterval = 60
+    private var adoptionRetryScheduled = false
+
+    /// While a session sync engine runs and hasn't completed its first fetch since launch (within
+    /// the grace period), a store playlist may still turn out to be another device's session.
+    private var adoptionWaitsForSessionSync: Bool {
+        guard SessionServerSync.shared != nil || SessionCloudSync.shared != nil else { return false }
+        return !SessionStore.shared.remoteSyncSettled && Date().timeIntervalSince(launchedAt) < Self.adoptionSyncGrace
+    }
+
+    private func scheduleAdoptionAfterSyncGrace() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.adoptionRetryScheduled else { return }
+            self.adoptionRetryScheduled = true
+            let remaining = max(1, Self.adoptionSyncGrace - Date().timeIntervalSince(self.launchedAt) + 1)
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                self.adoptionRetryScheduled = false
+                self.adoptManualPlaylistsSoon()
+            }
+        }
+    }
+
     private var adoptManualPlaylistsPending = false
 
-    /// Coalesces bursts of playlist changes into one adoption pass.
-    @objc private func adoptManualPlaylistsSoon() {
+    /// Coalesces bursts of playlist changes into one adoption pass. Fork: also called by the session
+    /// sync engines once their first fetch has applied (see `adoptManualPlaylists`).
+    @objc func adoptManualPlaylistsSoon() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.adoptManualPlaylistsPending else { return }
             self.adoptManualPlaylistsPending = true
@@ -1539,11 +1701,19 @@ class SessionManager {
                 }
             }
             // A folder-linked feeder that changed shape must reshape its session's store too.
-            for session in changedFeederSessions {
-                self.reconcileStoreToFeeder(session: session)
-            }
-            if changed {
-                NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged)
+            // Fork: on main, under the re-entrancy guard like every other reconcile — it can reach
+            // PlaybackManager / Up Next (removing a pruned playing episode), which are main-thread APIs.
+            DispatchQueue.main.async {
+                if !changedFeederSessions.isEmpty, !self.isReconcilingFeeder {
+                    self.isReconcilingFeeder = true
+                    defer { self.isReconcilingFeeder = false }
+                    for session in changedFeederSessions {
+                        self.reconcileStoreToFeeder(session: session)
+                    }
+                }
+                if changed {
+                    NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged)
+                }
             }
         }
     }
@@ -1552,18 +1722,26 @@ class SessionManager {
 
     /// A stock client can delete half a pair: a session whose store is gone degrades to
     /// removable; a rule session whose feeder is gone degrades to a static store.
+    ///
+    /// Fork: only for a playlist KNOWN to be gone. "Not found" is also what a playlist that simply
+    /// hasn't synced in yet looks like (this runs at launch, and the heal syncs to every device), so a
+    /// missing playlist counts only once Pocket Casts' sync has completed since launch (which re-runs
+    /// this), and never for a session edited within the last hour, whose playlist may still be on
+    /// its way from the device that made it.
     func healSessions() {
+        let absenceIsConclusive = playlistAbsenceIsConclusive
+        func isGone(_ playlistUuid: String, for session: Session) -> Bool {
+            if let playlist = DataManager.shared.findPlaylist(uuid: playlistUuid) { return playlist.wasDeleted }
+            let recentlyEdited = session.editedAt.map { Date().timeIntervalSince($0) < 3600 } ?? false
+            return absenceIsConclusive && !recentlyEdited
+        }
         for session in SessionStore.shared.sessions where session.uuid != SessionStore.globalInboxUuid {
-            if let storeUuid = session.storePlaylistUuid,
-               DataManager.shared.findPlaylist(uuid: storeUuid) == nil {
+            if let storeUuid = session.storePlaylistUuid, isGone(storeUuid, for: session) {
                 SessionStore.shared.delete(sessionUuid: session.uuid)
                 continue
             }
-            if case .smartPlaylist(let feederUuid) = session.feeder,
-               DataManager.shared.findPlaylist(uuid: feederUuid) == nil {
-                var updated = session
-                updated.feeder = .none
-                SessionStore.shared.upsert(updated)
+            if case .smartPlaylist(let feederUuid) = session.feeder, isGone(feederUuid, for: session) {
+                SessionStore.shared.mutateExistingSession(uuid: session.uuid) { $0.feeder = .none }
             }
         }
     }
@@ -1572,6 +1750,33 @@ class SessionManager {
         store.syncStatus = SyncStatus.notSynced.rawValue
         DataManager.shared.save(playlist: store)
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: store)
+    }
+}
+
+/// Fork: remembers whether a Pocket Casts sync has completed since launch (see
+/// `SessionManager.playlistAbsenceIsConclusive`), and fires once on the first one.
+private final class PocketCastsSyncTracker {
+    private let lock = NSLock()
+    private var completed = false
+    private var observer: NSObjectProtocol?
+    var onFirstCompletion: (() -> Void)?
+
+    init() {
+        observer = NotificationCenter.default.addObserver(forName: ServerNotifications.syncCompleted, object: nil, queue: nil) { [weak self] _ in
+            self?.markCompleted()
+        }
+    }
+
+    var hasCompleted: Bool {
+        lock.withLock { completed }
+    }
+
+    private func markCompleted() {
+        let isFirst = lock.withLock {
+            defer { completed = true }
+            return !completed
+        }
+        if isFirst { onFirstCompletion?() }
     }
 }
 
