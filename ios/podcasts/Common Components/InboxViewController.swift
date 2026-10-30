@@ -391,7 +391,8 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
             SessionManager.shared.removeFromAllSessions(episodeUuids: [episode.uuid])
         }
         if fromUpNext, let fresh = DataManager.shared.findBaseEpisode(uuid: episode.uuid) {
-            PlaybackManager.shared.removeIfPlayingOrQueued(episode: fresh, fireNotification: true, userInitiated: true)
+            // Fork: Remove from Up Next — a session's playing episode keeps playing from the session.
+            PlaybackManager.shared.removeFromUpNext(episode: fresh, userInitiated: true)
         }
         reloadData()
     }

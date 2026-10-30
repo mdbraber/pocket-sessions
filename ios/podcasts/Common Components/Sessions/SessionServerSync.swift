@@ -193,26 +193,12 @@ final class SessionServerSync {
             let alreadyFramed = Settings.playbackSession == session
                 && (episodeUuid.isEmpty || PlaybackManager.shared.currentEpisode?.uuid == episodeUuid)
             guard !alreadyFramed else { return }
-            PlaybackManager.shared.startPlaybackSession(session, autoPlay: false)
-            self.primeLeaderEpisode(episodeUuid, in: session)
+            // Fork: land on the episode the LEADER is playing when it's a playable member of the
+            // session; otherwise the session's own resume point.
+            let leader = episodeUuid.isEmpty ? nil : session.orderedEpisodes().first { $0.uuid == episodeUuid }
+            PlaybackManager.shared.startPlaybackSession(session, startingAt: leader.flatMap { PlaybackSession.isPlayable($0) ? $0 : nil }, autoPlay: false)
             FileLog.shared.addMessage("SessionServerSync: adopted playback pointer \(typeRaw)/\(uuid) (leader episode \(episodeUuid))")
         }
-    }
-
-    /// Fork: following means landing on the episode the LEADER is playing, not the lineup head that
-    /// `startPlaybackSession` primes. When that episode is a playable member of the session (and the
-    /// session actually started), re-prime it in place, without audio. Otherwise the head stays.
-    ///
-    /// Primed as a resume-from-paused (`playbackSessionPaused` set first) so `play(sessionEpisode:)`
-    /// treats it as a fresh pick: the head it replaces isn't an "interrupted" episode to be moved
-    /// to the top of the lineup's order (a synced reorder nobody asked for).
-    private func primeLeaderEpisode(_ episodeUuid: String, in session: PlaybackSession) {
-        guard !episodeUuid.isEmpty, Settings.playbackSession == session,
-              PlaybackManager.shared.currentEpisode?.uuid != episodeUuid,
-              let leader = session.orderedEpisodes().first(where: { $0.uuid == episodeUuid }),
-              PlaybackSession.isPlayable(leader) else { return }
-        Settings.playbackSessionPaused = true
-        PlaybackManager.shared.play(sessionEpisode: leader, autoPlay: false)
     }
 
     @objc private func podcastUpdated() {

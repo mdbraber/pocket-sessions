@@ -909,7 +909,16 @@ class SessionManager {
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: store)
 
         if let next {
-            PlaybackManager.shared.currentSessionEpisodeLeftLineup(sessionUuid: store.uuid, next: next.next)
+            // Fork: sync dedupe and folder rules reach here off the main thread; the player is
+            // main-thread only, and the hand-off re-checks that the session still plays it.
+            let storeUuid = store.uuid
+            if Thread.isMainThread {
+                PlaybackManager.shared.currentSessionEpisodeLeftLineup(sessionUuid: storeUuid, next: next.next)
+            } else {
+                DispatchQueue.main.async {
+                    PlaybackManager.shared.currentSessionEpisodeLeftLineup(sessionUuid: storeUuid, next: next.next)
+                }
+            }
         }
     }
 

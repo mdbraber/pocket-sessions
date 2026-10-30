@@ -1116,13 +1116,12 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         guard let session = browsedPlaybackSession else { return }
         AnalyticsPlaybackHelper.shared.currentSource = .upNext
         if session != Settings.playbackSession {
-            PlaybackManager.shared.startPlaybackSession(session, autoPlay: false)
+            // Fork: start the session AT the tapped episode — priming its first episode and then
+            // switching away from it moved that episode's row around Up Next for nothing.
+            PlaybackManager.shared.startPlaybackSession(session, startingAt: episode, autoPlay: true)
             // The session must actually have started for the pointer to be there.
             guard Settings.playbackSession == session else { return }
-        }
-        // startPlaybackSession primes the session's FIRST episode; if that's the tapped
-        // one there is nothing to switch to, just start the audio.
-        if PlaybackManager.shared.currentEpisode?.uuid == episode.uuid {
+        } else if PlaybackManager.shared.currentEpisode?.uuid == episode.uuid {
             PlaybackManager.shared.play()
         } else {
             PlaybackManager.shared.play(sessionEpisode: episode)

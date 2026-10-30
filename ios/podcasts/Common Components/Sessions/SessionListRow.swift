@@ -507,7 +507,8 @@ enum SessionListRows {
 
     /// Fork: where the ACTIVE session resumes (see `resumeEpisode(in:lastPlayedUuid:)`).
     static func resumeEpisode(of session: PlaybackSession) -> BaseEpisode? {
-        resumeEpisode(in: session.remainingEpisodes(excluding: nil), lastPlayedUuid: Settings.playbackSessionLastEpisodeUuid)
+        // One resume rule for the phone, CarPlay and the player (PlaybackSession.resumeEpisode).
+        session.resumeEpisode()
     }
 
     /// Fork: the lineup in the order it would actually PLAY from `startUuid` — that episode, the ones

@@ -295,7 +295,8 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
                 DataManager.shared.deleteEpisodes([episode.uuid], from: playlist)
                 NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: playlist)
             } else {
-                PlaybackManager.shared.removeIfPlayingOrQueued(episode: episode, fireNotification: true, userInitiated: true)
+                // Fork: Remove from Up Next — a session's playing episode keeps playing from the session.
+                PlaybackManager.shared.removeFromUpNext(episode: episode, userInitiated: true)
             }
             self.refreshSessionState()
             self.reloadTable()
