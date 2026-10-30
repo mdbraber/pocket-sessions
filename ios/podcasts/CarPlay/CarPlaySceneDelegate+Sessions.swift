@@ -17,13 +17,14 @@ extension CarPlaySceneDelegate {
     /// its "Show" toggles — `SessionListRows` is the single source of truth for which
     /// sessions exist and how they're ordered (it already drops the global Inbox, the hidden
     /// feeder stores, and sessions whose store playlist is gone).
-    private var sessionRows: [(session: Session, store: EpisodeFilter)] {
+    /// Fork: the built `SessionListRow` rides along, so counts match the phone's (unfinished only).
+    private var sessionRows: [(session: Session, store: EpisodeFilter, row: SessionListRow)] {
         SessionListRows.current(sort: .recentlyPlayed, filters: .unfiltered)
             .compactMap { row in
                 guard let session = SessionStore.shared.session(uuid: row.sessionUuid),
                       let storeUuid = row.storeUuid,
                       let store = DataManager.shared.findPlaylist(uuid: storeUuid) else { return nil }
-                return (session, store)
+                return (session, store, row)
             }
     }
 
@@ -39,9 +40,9 @@ extension CarPlaySceneDelegate {
     /// beneath (tap a tile to play it in that world).
     var queueTabSections: [CPListSection] {
         let rows = sessionRows
-        // "Most recent" is the chooser's first row, not the playback pointer: the session you
-        // last listened to still leads the tab when nothing is playing at all.
-        let current = rows.first
+        // Fork: the phone's notion of "current" — the active session (playing or parked), else the
+        // most recently played one, so the session you last listened to still leads when idle.
+        let current = rows.first { $0.row.isActive } ?? rows.first
 
         // The playing episode belongs to whichever world owns playback — while a session
         // plays, it must NOT appear under Up Next.
@@ -54,7 +55,7 @@ extension CarPlaySceneDelegate {
 
         var sessionSection: CPListSection?
         if let current {
-            let lineup: [BaseEpisode] = DataManager.shared.playlistEpisodes(for: current.store, limit: 8)
+            let lineup = Array(upcomingEpisodes(store: current.store, isActive: current.row.isActive).prefix(8))
             let item = worldTilesItem(title: current.store.playlistName,
                                       episodes: lineup,
                                       onTileTap: { [weak self] episode in self?.playEpisodeInSession(episode, session: current.session) },
@@ -64,7 +65,7 @@ extension CarPlaySceneDelegate {
 
         var sections = worldSections(upNext: upNextSection, session: sessionSection, leaderStoreUuid: current?.store.uuid)
 
-        let others = rows.dropFirst().prefix(Constants.Limits.maxCarplayItems)
+        let others = rows.filter { $0.store.uuid != current?.store.uuid }.prefix(Constants.Limits.maxCarplayItems)
         if !others.isEmpty {
             let items: [CPListTemplateItem] = others.map(switchRow)
             sections.append(CPListSection(items: items))
@@ -128,9 +129,10 @@ extension CarPlaySceneDelegate {
 
     /// One session as a plain row: tap opens its episode list, where "Play Session" or an
     /// episode hands playback over.
-    private func switchRow(for row: (session: Session, store: EpisodeFilter)) -> CPListItem {
+    private func switchRow(for row: (session: Session, store: EpisodeFilter, row: SessionListRow)) -> CPListItem {
         let isActive = sessionWorldActive && row.store.uuid == Settings.playbackSession?.uuid
-        let remaining = SessionFeederEngine.storeMemberUuids(for: row.session).count
+        // Fork: what's still to play, counted as the phone counts it — not every store member.
+        let remaining = row.row.episodeCount
         let detail = isActive ? L10n.nowPlaying : L10n.episodeCountPluralFormat(remaining.localized())
         let item = CPListItem(text: row.store.playlistName, detailText: detail, image: row.store.grid())
         item.isPlaying = isActive
@@ -148,6 +150,14 @@ extension CarPlaySceneDelegate {
         }
     }
 
+    /// Fork: the episodes the session would actually play, in play order — unfinished only, starting
+    /// at its resume episode (active) or its next one, wrapping like playback does.
+    private func upcomingEpisodes(store: EpisodeFilter, isActive: Bool) -> [BaseEpisode] {
+        let remaining = PlaybackSession(type: .playlist, uuid: store.uuid).remainingEpisodes(excluding: nil)
+        let start = isActive ? SessionListRows.resumeEpisode(in: remaining, lastPlayedUuid: Settings.playbackSessionLastEpisodeUuid) : remaining.first
+        return SessionListRows.playOrder(of: remaining, startingAt: start?.uuid)
+    }
+
     // MARK: - World switching
 
     /// Hands playback to a session's world, mirroring the app's Switch Session sheet: start it if
@@ -161,7 +171,8 @@ extension CarPlaySceneDelegate {
         if target != Settings.playbackSession {
             SessionManager.shared.play(session: session) // guards empty, then startPlaybackSession
         } else if Settings.playbackSessionPaused {
-            if let episode = target.nextEpisode(after: nil) {
+            // Fork: resume where the phone does — the last-played episode, else the first unfinished.
+            if let episode = SessionListRows.resumeEpisode(of: target) {
                 PlaybackManager.shared.play(sessionEpisode: episode)
             }
         } else if !PlaybackManager.shared.isPlaying {
