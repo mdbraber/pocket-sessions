@@ -215,7 +215,9 @@ extension PlayerContainerViewController {
         let shouldShowTranscript = layout.isSplit && isLargeScreenTranscriptAvailable(for: playingEpisode)
         let shouldShowNotes = (playingEpisode is Episode)
         let shouldShowChapters = PlaybackManager.shared.chapterCount() > 0
-        if !force, shouldShowTranscript == layout.showingTranscript, shouldShowNotes == showingNotes, shouldShowChapters == showingChapters, showingBookmarks {
+        // Fork: only surface Sessions when the playing episode is in at least one lineup.
+        let shouldShowSessions = (playingEpisode is Episode) && !SessionManager.shared.sessionsHolding(episodeUuids: [playingEpisode.uuid]).isEmpty
+        if !force, shouldShowTranscript == layout.showingTranscript, shouldShowNotes == showingNotes, shouldShowChapters == showingChapters, shouldShowSessions == showingSessions, showingBookmarks {
             return
         }
 
@@ -224,6 +226,7 @@ extension PlayerContainerViewController {
         layout.showingTranscript = shouldShowTranscript
         showingNotes = shouldShowNotes
         showingChapters = shouldShowChapters
+        showingSessions = shouldShowSessions
         showingBookmarks = true
 
         var tabs: [(PlayerTabs, PlayerItemViewController)] = []
@@ -235,6 +238,10 @@ extension PlayerContainerViewController {
         }
         if shouldShowChapters {
             tabs.append((.chapters, chaptersItem))
+        }
+        // Fork: Sessions sits after Chapters, before Bookmarks, as in the compact player.
+        if shouldShowSessions {
+            tabs.append((.sessions, sessionsItem))
         }
         tabs.append((.bookmarks, bookmarksItem))
 
@@ -287,9 +294,9 @@ extension PlayerContainerViewController {
     /// themselves. The transcript sets its own margin.
     private func largeScreenContentMargin(of tab: PlayerTabs) -> CGFloat? {
         switch tab {
-        // Fork: Sessions is a list like Chapters (the large screen layout doesn't add it yet).
-        case .showNotes, .chapters, .sessions: 20
-        case .bookmarks: 16
+        case .showNotes, .chapters: 20
+        // Fork: the Sessions rows pad themselves like the bookmarks.
+        case .bookmarks, .sessions: 16
         case .nowPlaying, .transcript: nil
         }
     }
@@ -329,7 +336,7 @@ extension PlayerContainerViewController {
     }
 
     private func removeLargeScreenTabPages() {
-        let items: [PlayerItemViewController] = [showNotesItem, chaptersItem, bookmarksItem]
+        let items: [PlayerItemViewController] = [showNotesItem, chaptersItem, sessionsItem, bookmarksItem]
         for item in items where item.parent != nil {
             item.willMove(toParent: nil)
             item.view.removeFromSuperview()
