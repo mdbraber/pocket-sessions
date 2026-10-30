@@ -52,6 +52,12 @@ class SessionsPlayerItemViewController: PlayerItemViewController {
         Constants.Notifications.playbackTrackChanged.publisher().sink { [weak self] _ in
             self?.updateCurrentEpisode()
         }.store(in: &cancellables)
+
+        // Fork: whether a session covers this track changes when sessions are created or deleted
+        // (here or by sync), not only when the track does.
+        SessionStore.changed.publisher().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.updateAddToSession()
+        }.store(in: &cancellables)
     }
 
     override func willBeRemovedFromPlayer() {
@@ -62,6 +68,11 @@ class SessionsPlayerItemViewController: PlayerItemViewController {
     private func updateCurrentEpisode() {
         let episode = PlaybackManager.shared.currentEpisode as? Episode
         viewModel.episodeUuid = episode?.uuid
+        updateAddToSession()
+    }
+
+    private func updateAddToSession() {
+        let episode = PlaybackManager.shared.currentEpisode as? Episode
         // Sessions exist only for subscribed podcasts — drop the Add to Session row when
         // nothing could receive this track (unsubscribed podcast, no covering session),
         // matching every other surface. Re-evaluated per track, since the player's tab

@@ -36,7 +36,8 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
                 // Move to Top / Move to Bottom within the POOL — Up Next and the current session are
                 // pinned above it, so only pool sessions reorder.
                 guard sessionPlacement(at: listIndex) == .pool else { return nil }
-                let poolTop = 1 + (sessionListHasCurrent ? 1 : 0)
+                // Fork: the pinned block is 0–2 rows deep — Up Next can be hidden when empty.
+                let poolTop = (sessionListHasUpNext ? 1 : 0) + (sessionListHasCurrent ? 1 : 0)
                 let poolBottom = max(sessionListRows.count - 1, poolTop)
                 let moveToTop = SwipeAction(style: .default, title: nil) { [weak self] _, _ in
                     self?.reorderSessionList(from: listIndex, to: poolTop)
@@ -214,7 +215,8 @@ extension UpNextViewController: SwipeTableViewCellDelegate, SwipeHandler {
         let moveToTop = SwipeAction(style: .default, title: nil) { [weak self] _, indexPath in
             // Fork (Model B): move to the TOP OF THE TAIL — below the pinned current — rather than
             // making it the now-playing item (that's a play-button gesture, not a reorder swipe).
-            self?.moveSessionEpisode(fromRow: indexPath.row, toRow: 0)
+            // "Top of the tail" means "plays next": directly after the card in the lineup order.
+            self?.moveSessionEpisodeToPlayNext(fromRow: indexPath.row)
         }
         moveToTop.image = UIImage(named: "upnext-movetotop")
         moveToTop.backgroundColor = ThemeColor.support04()

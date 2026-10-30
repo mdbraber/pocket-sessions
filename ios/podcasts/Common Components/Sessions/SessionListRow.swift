@@ -300,10 +300,7 @@ enum SessionListRows {
             // except that the ACTIVE session resumes at its last-played episode while that
             // one is still in the lineup and unfinished (mirrors the paused-session resume
             // row in UpNextViewController+Table).
-            var next = remaining.first
-            if isActive, let resumeUuid, let resume = remaining.first(where: { $0.uuid == resumeUuid }) {
-                next = resume
-            }
+            let next = isActive ? resumeEpisode(in: remaining, lastPlayedUuid: resumeUuid) : remaining.first
 
             let totalRemaining = remaining.reduce(0.0) { $0 + max(0, $1.duration - $1.playedUpTo) }
 
@@ -493,6 +490,44 @@ enum SessionListRows {
         case .orderedDescending: return false
         case .orderedSame: return lhs.index < rhs.index
         }
+    }
+
+    // MARK: - Resume and play order
+
+    /// Fork: the episode a session resumes at — its last-played episode while that one is still in
+    /// the lineup and unfinished, else the first unfinished one. The single rule behind the phone's
+    /// resume, the lineup's pinned card, the chooser row and CarPlay. `remaining` is the lineup's
+    /// unfinished episodes in order (`PlaybackSession.remainingEpisodes(excluding: nil)`).
+    static func resumeEpisode(in remaining: [BaseEpisode], lastPlayedUuid: String?) -> BaseEpisode? {
+        if let lastPlayedUuid, let resume = remaining.first(where: { $0.uuid == lastPlayedUuid }) {
+            return resume
+        }
+        return remaining.first
+    }
+
+    /// Fork: where the ACTIVE session resumes (see `resumeEpisode(in:lastPlayedUuid:)`).
+    static func resumeEpisode(of session: PlaybackSession) -> BaseEpisode? {
+        resumeEpisode(in: session.remainingEpisodes(excluding: nil), lastPlayedUuid: Settings.playbackSessionLastEpisodeUuid)
+    }
+
+    /// Fork: the lineup in the order it would actually PLAY from `startUuid` — that episode, the ones
+    /// after it, then wrapping round to the earlier ones (what `PlaybackSession.nextEpisode(after:)`
+    /// walks). A missing or nil start leaves the lineup order as it is.
+    static func playOrder(of remaining: [BaseEpisode], startingAt startUuid: String?) -> [BaseEpisode] {
+        guard let startUuid, let start = remaining.firstIndex(where: { $0.uuid == startUuid }) else { return remaining }
+        return Array(remaining[start...] + remaining[..<start])
+    }
+
+    /// Fork: a hand reorder of the VISIBLE sessions (a search can hide some) merged into the full
+    /// order: the shown sessions take the shown slots in their new order, and every hidden session
+    /// keeps its own slot — so writing positions never collides with a hidden session's. Uuids not in
+    /// `full` (the pinned Up Next row) are dropped.
+    static func mergingVisibleOrder(_ visible: [String], into full: [String]) -> [String] {
+        let fullSet = Set(full)
+        let shown = visible.filter { fullSet.contains($0) }
+        let shownSet = Set(shown)
+        var queue = shown.makeIterator()
+        return full.map { uuid in shownSet.contains(uuid) ? (queue.next() ?? uuid) : uuid }
     }
 
     // MARK: - Pieces
