@@ -185,7 +185,7 @@ class NotificationsViewController: PCViewController, UITableViewDataSource, UITa
         default:
             let cell = tableView.dequeueReusableCell(withIdentifier: switchCellId, for: indexPath) as! SwitchCell
             cell.cellLabel.text = row.description
-            cell.cellSwitch.isOn = row.value
+            cell.cellSwitch.isOn = row.value && !notificationsDenied
             cell.cellSwitch.tag = row.rawValue
             cell.cellSwitch.removeTarget(self, action: nil, for: UIControl.Event.valueChanged)
             cell.cellSwitch.addTarget(self, action: #selector(notificationToggled(_:)), for: UIControl.Event.valueChanged)

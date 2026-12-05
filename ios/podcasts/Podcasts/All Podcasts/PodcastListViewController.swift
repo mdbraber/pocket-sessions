@@ -41,6 +41,7 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
     var gridLayout: LibraryType = Settings.libraryType
 
     var isEditingOrder = false
+    var hasReorderedItems = false
     var savedRightBarButtonItem: UIBarButtonItem?
 
     private var lastWillLayoutWidth: CGFloat = 0
@@ -104,6 +105,7 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
         setupSearchBar()
         setupRefreshControl()
 
+        podcastsCollectionView.prefetchDataSource = self
         podcastsCollectionView.dragDelegate = self
         podcastsCollectionView.dropDelegate = self
         podcastsCollectionView.dragInteractionEnabled = false
@@ -132,7 +134,8 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
             "badge_type": Settings.podcastBadgeType,
             "layout": Settings.libraryType,
             "number_of_podcasts": homeGridDataHelper.numberOfPodcasts,
-            "number_of_folders": homeGridDataHelper.numberOfFolders
+            "number_of_folders": homeGridDataHelper.numberOfFolders,
+            "hide_played_podcasts": FeatureFlag.hidePlayedPodcasts.enabled && Settings.hidePlayedPodcasts
         ])
 
         showRecentlyPlayedSortingTipIfNeeded()
@@ -168,6 +171,7 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
         bannerTask?.cancel()
         navigationController?.navigationBar.shadowImage = nil
         removeAllCustomObservers()
+        refreshQueue.cancelAllOperations()
         if isEditingOrder {
             setEditingOrder(false)
         }
@@ -189,6 +193,7 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
         // inbox). Gated so other badge modes don't pay for the extra rebuilds.
         addCustomObserver(SessionStore.changed, selector: #selector(sessionStateChanged))
         addCustomObserver(Constants.Notifications.upNextQueueChanged, selector: #selector(sessionStateChanged))
+        addCustomObserver(Constants.Notifications.manyEpisodesChanged, selector: #selector(refreshGridItems))
 
         addCustomObserver(Constants.Notifications.folderChanged, selector: #selector(refreshGridItems))
         addCustomObserver(Constants.Notifications.folderDeleted, selector: #selector(refreshGridItems))
@@ -392,13 +397,15 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
     }
 
     @objc func refreshGridItems() {
+        refreshQueue.cancelAllOperations()
         refreshQueue.addOperation { [weak self] in
             guard let strongSelf = self else { return }
 
             let oldData = strongSelf.gridItems
-            var newData = HomeGridDataHelper.gridListItems(orderedBy: Settings.homeFolderSortOrder, badgeType: Settings.podcastBadgeType)
+            let hiddenPodcastUuids = Settings.hiddenPodcastUuids()
+            var newData = HomeGridDataHelper.gridListItems(orderedBy: Settings.homeFolderSortOrder, badgeType: Settings.podcastBadgeType, hiddenPodcastUuids: hiddenPodcastUuids)
 
-            if newData.isEmpty {
+            if newData.isEmpty, hiddenPodcastUuids.isEmpty {
                 newData = [HomeGridListItem.empty]
             }
 
@@ -478,15 +485,26 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
         badgesAction.submenu = { [weak self] in self?.makeBadgeOptionsPicker() }
         optionsPicker.addAction(action: badgesAction)
 
-        let shareAction = OptionAction(label: L10n.podcastsShare, icon: "podcast-share") {
-            let shareController = SharePodcastsViewController()
-            shareController.delegate = self
-            let navController = SJUIUtils.navController(for: shareController)
-            self.present(navController, animated: true, completion: nil)
-            Analytics.track(.podcastsListModalOptionTapped, properties: ["option": "share"])
+        if FeatureFlag.hidePlayedPodcasts.enabled {
+            let playedPodcastsAction = OptionAction(label: L10n.podcastsPlayedPodcasts, secondaryLabel: playedPodcastsLabel(hide: Settings.hidePlayedPodcasts), icon: "eye") {
+                Analytics.track(.podcastsListModalOptionTapped, properties: ["option": "played_podcasts"])
+            }
+            playedPodcastsAction.submenu = { [weak self] in self?.makePlayedPodcastsOptionsPicker() }
+            optionsPicker.addAction(action: playedPodcastsAction)
         }
-        optionsPicker.addAction(action: shareAction)
 
+        // Share Podcasts lists every followed podcast, including the ones Played Podcasts hides,
+        // so it depends on the library and not on what the grid shows.
+        if DataManager.shared.podcastCount() > 0 {
+            let shareAction = OptionAction(label: L10n.podcastsShare, icon: "podcast-share") {
+                let shareController = SharePodcastsViewController()
+                shareController.delegate = self
+                let navController = SJUIUtils.navController(for: shareController)
+                self.present(navController, animated: true, completion: nil)
+                Analytics.track(.podcastsListModalOptionTapped, properties: ["option": "share"])
+            }
+            optionsPicker.addAction(action: shareAction)
+        }
         optionsPicker.present(from: self)
 
         Analytics.track(.podcastsListOptionsButtonTapped)
@@ -531,6 +549,25 @@ class PodcastListViewController: PCViewController, ShareListDelegate {
         }
 
         return options
+    }
+
+    private func makePlayedPodcastsOptionsPicker() -> OptionsPicker {
+        let options = OptionsPicker(title: L10n.podcastsPlayedPodcasts.localizedUppercase, description: L10n.podcastsPlayedPodcastsDescription)
+
+        for hide in [false, true] {
+            let action = OptionAction(label: playedPodcastsLabel(hide: hide), selected: Settings.hidePlayedPodcasts == hide) { [weak self] in
+                Settings.hidePlayedPodcasts = hide
+                self?.refreshGridItems()
+                Analytics.track(.podcastsListPlayedPodcastsChanged, properties: ["hide": hide])
+            }
+            options.addAction(action: action)
+        }
+
+        return options
+    }
+
+    private func playedPodcastsLabel(hide: Bool) -> String {
+        hide ? L10n.podcastsPlayedPodcastsHide : L10n.podcastsPlayedPodcastsShow
     }
 
     override func handleThemeChanged() {

@@ -54,3 +54,4 @@ config/Local.xcconfig
 # Fork: local TestFlight archive/export output
 build/
 *.swp
+fastlane/Preview.html

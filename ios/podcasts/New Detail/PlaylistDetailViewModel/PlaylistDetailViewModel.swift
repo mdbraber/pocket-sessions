@@ -392,6 +392,7 @@ class PlaylistDetailViewModel: ObservableObject {
     private(set) var playlist: EpisodeFilter
     @Published private(set) var isSearching = false
     private(set) var firstTimeLoading = true
+    private(set) var hasCachedHeader = false
     private(set) var archivedEpisodesCount: Int = 0
 
     private var searchTerm: String = ""
@@ -425,12 +426,22 @@ class PlaylistDetailViewModel: ObservableObject {
         if let tab = Self.pendingInitialTab.removeValue(forKey: playlist.uuid) {
             selectedTriageTab = tab
         }
+        applyCachedHeader()
         self.dataSource = makeSections(episodes: [])
     }
 
     /// Fork: navigation can request the tab a playlist opens on (keyed by uuid, consumed once).
     static var pendingInitialTab: [String: TriageTab] = [:]
 
+    private func applyCachedHeader() {
+        guard FeatureFlag.playlistDataCacheBeforeQuery.enabled,
+              let metadata = playlistMetadataLoader.cachedMetadata(for: playlist.uuid),
+              metadata.episodeCount > 0 else { return }
+        hasCachedHeader = true
+        playlistName = playlist.playlistName
+        playlistEpisodesCount = metadata.episodeCount
+        images = metadata.images
+    }
     func update(data: DataSourceValue, then block: (() -> Void)? = nil) {
         self.dataSource = data
 
@@ -799,7 +810,11 @@ class PlaylistDetailViewModel: ObservableObject {
         if episodes.isEmpty {
             // One placeholder, context-aware in the cell: "no episodes match this filter" when a
             // preset or search is narrowing, plain "no episodes" when the list is genuinely empty.
-            episodeElements = [PlaylistTabEmptyPlaceholder()]
+            if hasCachedHeader, firstTimeLoading {
+                episodeElements = [PlaylistLoadingPlaceholder()]
+            } else {
+                episodeElements = [PlaylistTabEmptyPlaceholder()]
+            }
         } else {
             episodeElements = groupedElements(episodes)
         }
@@ -915,5 +930,15 @@ extension PlaylistDetailViewModel {
             // Avoid animation as long we use the current diffable framework
             self?.onChange(changeSetTuple.1, false, changeSetTuple.0)
         }
+    }
+}
+
+class PlaylistLoadingPlaceholder: ListItem {
+    override var differenceIdentifier: String {
+        "playlistLoading"
+    }
+
+    override func handleIsEqual(_ otherItem: ListItem) -> Bool {
+        otherItem is PlaylistLoadingPlaceholder
     }
 }

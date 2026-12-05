@@ -41,6 +41,10 @@ struct PlaylistHeaderView: View {
         }
     }
 
+    private var isPlayAllSecondary: Bool {
+        viewModel.isSearching || viewModel.firstTimeLoading
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             VStack(spacing: 0) {
@@ -88,11 +92,11 @@ struct PlaylistHeaderView: View {
                     Spacer()
                     actionButton(
                         type: .playAll,
-                        color: viewModel.isSearching ? theme.primaryText01 : theme.primaryUi01,
+                        color: isPlayAllSecondary ? theme.primaryText01 : theme.primaryUi01,
                         image: Image("filter_play"),
                         title: viewModel.playAllButtonTitle,
-                        background: viewModel.isSearching ? .clear : theme.primaryInteractive01,
-                        stroke: viewModel.isSearching ? theme.primaryUi05 : nil) { type in
+                        background: isPlayAllSecondary ? .clear : theme.primaryInteractive01,
+                        stroke: isPlayAllSecondary ? theme.primaryUi05 : nil) { type in
                             viewModel.onButtonTapped(type)
                     }
                     // Fork: LONG-PRESS "Play Session" to Queue Session — float it to the top of the
@@ -105,7 +109,9 @@ struct PlaylistHeaderView: View {
                     )
                     Spacer()
                 }
-                .animation(.easeInOut(duration: 0.2), value: viewModel.isSearching)
+                .disabled(viewModel.firstTimeLoading)
+                .opacity(viewModel.firstTimeLoading ? 0.3 : 1)
+                .animation(.easeInOut(duration: 0.2), value: isPlayAllSecondary)
                 Spacer().frame(height: itemMargin)
 
                 if viewModel.showsTriageTabStrip, !viewModel.isSearching {

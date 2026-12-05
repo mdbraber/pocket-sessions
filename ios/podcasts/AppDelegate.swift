@@ -3,7 +3,6 @@ import AutomatticRemoteLogging
 import BackgroundTasks
 import Combine
 import Firebase
-import FirebasePerformance
 import Foundation
 import PocketCastsDataModel
 import PocketCastsServer
@@ -11,12 +10,11 @@ import PocketCastsUtils
 import Sentry
 
 class AppDelegate: UIResponder, UIApplicationDelegate {
-    private static let initialRefreshDelay = 2.seconds
+    private static let initialRefreshDelay = 1.second
     private static let minTimeBetweenRefreshes = 5.minutes
 
     private let shortcutManager = ShortcutManager()
     private let badgeHelper = BadgeHelper()
-    private let traceHandler = TraceHelper()
 
     @objc var backgroundSessionCompletionHandler: (() -> Void)?
 
@@ -37,8 +35,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // Fork: register the API relay before anything can make a request. With the toggle off (the
         // default) it declines every request and the loading system behaves exactly as before.
         PCAPIRelaySettings.install()
+
+        ImageManager.readDisplayScale()
+        ImageManager.setUpMemoryStorage()
+
+        #if DEBUG
+        QALaunchHooks.prepareForLaunch()
+        #endif
+
         configureFirebase()
-        TraceManager.shared.setup(handler: traceHandler)
 
         setupSecrets()
         addAnalyticsObservers()
@@ -113,6 +118,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             postLaunchSetup()
             checkIfRestoreCleanupRequired()
 
+            ImageManager.shared.removeUnrequestedPodcastImages()
             ImageManager.shared.updatePodcastImagesIfRequired()
             WidgetHelper.shared.cleanupAppGroupImages()
             SiriShortcutsManager.shared.setup()
@@ -122,6 +128,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             if FeatureFlag.enableLocalizationHeaders.enabled {
                 LocalizationHelper.provider = InternationalizationProvider(userRegion: Settings.userRegion())
             }
+
+            #if DEBUG
+            QALaunchHooks.runIfRequested()
+            #endif
         }
 
         badgeHelper.setup()
@@ -203,9 +213,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // See NewEpisodePushRecovery.
         NewEpisodePushRecovery.recover(userInfo: userInfo)
         RefreshManager.shared.refreshPodcasts(completion: { refreshFetchResult in
-            completionHandler(self.convertRefreshResult(result: refreshFetchResult))
+            self.updateBadgeAfterRefresh {
+                completionHandler(self.convertRefreshResult(result: refreshFetchResult))
+            }
         })
         badgeHelper.updateBadge()
+    }
+
+    private func updateBadgeAfterRefresh(then completion: @escaping () -> Void) {
+        guard FeatureFlag.updateBadgeAfterBackgroundRefresh.enabled else {
+            completion()
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            self.badgeHelper.updateBadge()
+            completion()
+        }
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -303,12 +327,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private func handleAppRefresh(task: BGTask) {
         scheduleNextBackgroundRefresh()
 
+        let startDate = Date()
         task.expirationHandler = {
-            FileLog.shared.addMessage("Background refresh timed out")
+            FileLog.shared.addMessage("Background refresh timed out after \(startDate.elapsedTimeDescription)")
         }
 
         RefreshManager.shared.refreshPodcasts(completion: { refreshFetchResult in
-            task.setTaskCompleted(success: refreshFetchResult != .failed)
+            FileLog.shared.addMessage("Background refresh finished in \(startDate.elapsedTimeDescription) with result \(refreshFetchResult)")
+            self.updateBadgeAfterRefresh {
+                task.setTaskCompleted(success: refreshFetchResult != .failed)
+            }
         })
         badgeHelper.updateBadge()
     }

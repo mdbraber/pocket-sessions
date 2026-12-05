@@ -347,7 +347,11 @@ class PlayerContainerViewController: SimpleNotificationsViewController, PlayerTa
     private func setupGestures() {
         #if !APPCLIP
         let panGesture = UIPanGestureRecognizer(target: self, action: #selector(panGestureRecognizerHandler(_:)))
-        panGesture.cancelsTouchesInView = false
+        // Cancel the touch in the view under the finger once the dismiss drag is recognized. The
+        // player moves with the finger, so the touch never leaves the row it started on, and a
+        // list too short to scroll can't cancel it itself: releasing would select that row,
+        // seeking to a chapter just after the player closes.
+        panGesture.cancelsTouchesInView = true
         panGesture.delegate = self
         view.addGestureRecognizer(panGesture)
         // Make the horizontal page swipe wait for the dismiss pan to either begin or
@@ -485,6 +489,8 @@ class PlayerContainerViewController: SimpleNotificationsViewController, PlayerTa
                 self?.showGeneratedTranscriptsPremiumOverlay()
             }
         }
+        headerView.accessibilityElementsHidden = true
+        nowPlayingItem.view.accessibilityElements = [nowPlayingItem.bottomControlsStackView, nowPlayingItem.errorContainer].compactMap { $0 }
     }
 
     private func showGeneratedTranscriptsPremiumOverlay() {
@@ -514,6 +520,8 @@ class PlayerContainerViewController: SimpleNotificationsViewController, PlayerTa
         transcriptsItem.removeFromParent()
         transcriptsItem.view.removeFromSuperview()
         transcriptsItem.didDisappear()
+        headerView.accessibilityElementsHidden = false
+        nowPlayingItem.view.accessibilityElements = nil
     }
 
     private func configureTranscriptView() {

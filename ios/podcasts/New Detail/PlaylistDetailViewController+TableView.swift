@@ -13,6 +13,7 @@ extension PlaylistDetailViewController: UITableViewDataSource {
         tableView.register(PlaylistHeaderViewCell.self, forCellReuseIdentifier: PlaylistHeaderViewCell.reuseIdentifier)
         tableView.register(PlaylistArchiveViewCell.self, forCellReuseIdentifier: PlaylistArchiveViewCell.reuseIdentifier)
         tableView.register(UINib(nibName: "HeadingCell", bundle: nil), forCellReuseIdentifier: "GroupHeading")
+        tableView.register(PlaylistLoadingCell.self, forCellReuseIdentifier: PlaylistLoadingCell.reuseIdentifier)
     }
 
     func registerLongPress() {
@@ -109,6 +110,10 @@ extension PlaylistDetailViewController: UITableViewDataSource {
             guard let itemAtRow = viewModel.dataSource[safe: indexPath.section]?.elements[safe: indexPath.row] as? ListItem else {
                 FileLog.shared.addMessage("Playlist Detail tableView: missing ListItem in section \(indexPath.section), row \(indexPath.row)")
                 return UITableViewCell()
+            }
+
+            if itemAtRow is PlaylistLoadingPlaceholder {
+                return tableView.dequeueReusableCell(withIdentifier: PlaylistLoadingCell.reuseIdentifier, for: indexPath)
             }
 
             if let groupHeader = itemAtRow as? PlaylistGroupHeaderPlaceholder {
@@ -585,7 +590,8 @@ private extension PlaylistDetailViewController {
         return model == .episodes || model == .browse
     }
 
-    var searchHeaderSection: PlaylistDetailViewModel.Section {
+    var searchHeaderSection: PlaylistDetailViewModel.Section? {
+        if viewModel.firstTimeLoading { return nil }
         if viewModel.isManualPlaylist, viewModel.session == nil { return .archive }
         // Fork: the search bar anchors above whichever tab section is visible.
         if viewModel.usesTriageTabs {
@@ -778,4 +784,28 @@ fileprivate class DummyEmptyCell: ThemeableCell {
     override func setSelected(_ selected: Bool, animated: Bool) {}
     override func setHighlighted(_ highlighted: Bool, animated: Bool) {}
     override func setEditing(_ editing: Bool, animated: Bool) {}
+}
+
+fileprivate class PlaylistLoadingCell: ThemeableCell {
+    static let reuseIdentifier = "PlaylistLoadingCell"
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentConfiguration = UIHostingConfiguration {
+            ProgressView()
+                .tint(Color(uiColor: ThemeColor.primaryText02()))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+        }
+        .background(.clear)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func setSelected(_ selected: Bool, animated: Bool) {}
+    override func setHighlighted(_ highlighted: Bool, animated: Bool) {}
 }
