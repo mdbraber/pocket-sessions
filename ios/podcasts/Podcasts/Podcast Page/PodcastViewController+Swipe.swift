@@ -1,25 +1,25 @@
 import Foundation
 import PocketCastsDataModel
 import PocketCastsUtils
-import SwipeCellKit
+import SwiftUI
 import UIKit
 
-extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
-    // MARK: - SwipeTableViewCellDelegate
+extension PodcastViewController: SwipeHandler {
+    // MARK: - Swipe Actions
 
-    func tableView(_ tableView: UITableView, editActionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> [SwipeAction]? {
+    func episodeSwipeActionsConfiguration(for edge: HorizontalEdge, at indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         // Reorder mode suspends swipes — a horizontal drag there is an attempt to grab the grip.
         guard currentViewMode == .episodes, !isMultiSelectEnabled, !lineupReorderMode,
               indexPath.section == PodcastViewController.allEpisodesSection,
               let episode = episodeAtIndexPath(indexPath) else { return nil }
 
-        switch orientation.resolvedForLayoutDirection {
-        case .left:
+        let tableView = tableView()
+        switch edge {
+        case .leading:
             // Session (lineup) rows keep the queue actions; Episodes rows speak the
             // shared triage vocabulary (Add to Session · Play Next · Play Last).
             if showingSession {
-                let actions = SwipeActionsHelper.createLeftActionsForEpisode(episode, tableView: tableView, indexPath: indexPath, swipeHandler: self)
-                return actions.swipeKitActions()
+                return SwipeActionsHelper.createLeftActionsForEpisode(episode, tableView: tableView, indexPath: indexPath, swipeHandler: self).swipeActions()
             }
             // Sessions exist only for subscribed podcasts: on an unsubscribed page with no
             // session, the green verb has nowhere to land — offer only Add to… (Up Next).
@@ -32,13 +32,12 @@ extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
                     guard let self, let podcast = self.podcast else { return }
                     self.loadLocalEpisodes(podcast: podcast, animated: true)
                 }
-            })
-        case .right:
+            }).configuration()
+        case .trailing:
             // Session rows: remove-at-edge like any lineup. Episodes rows: triage
             // (Remove from Session if local · Archive/Unarchive · Mark as (Un)Seen).
             if showingSession {
-                let actions = SwipeActionsHelper.createRightActionsForEpisode(episode, tableView: tableView, indexPath: indexPath, swipeHandler: self)
-                return actions.swipeKitActions()
+                return SwipeActionsHelper.createRightActionsForEpisode(episode, tableView: tableView, indexPath: indexPath, swipeHandler: self).swipeActions()
             }
             return TriageSwipes.rightActions(for: episode, inLocalSession: cachedSessionMemberUuids.contains(episode.uuid), removeFromSession: { [weak self] in
                 guard let self, let podcast = self.podcast else { return }
@@ -52,7 +51,7 @@ extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
                 // won't redraw the swiped row — refresh visible dots directly first.
                 self.refreshVisibleUnseenDots()
                 self.loadLocalEpisodes(podcast: podcast, animated: true)
-            })
+            }).configuration()
         }
     }
 
@@ -65,19 +64,6 @@ extension PodcastViewController: SwipeTableViewCellDelegate, SwipeHandler {
                   let episode = episodeAtIndexPath(indexPath) else { continue }
             cell.setUnseenIndicator(visible: unseen.contains(episode.uuid))
         }
-    }
-
-    func tableView(_ tableView: UITableView, editActionsOptionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> SwipeOptions {
-        var options = SwipeOptions()
-
-        switch orientation.resolvedForLayoutDirection {
-        case .left:
-            options.expansionStyle = .selection
-        case .right:
-            options.expansionStyle = .destructive(automaticallyDelete: false)
-        }
-
-        return options
     }
 
     // MARK: - SwipeActionsHandler

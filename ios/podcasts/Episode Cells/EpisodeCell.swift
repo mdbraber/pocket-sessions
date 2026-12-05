@@ -357,18 +357,40 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
 
     var isMultiSelectEnabled = false
     override func setEditing(_ editing: Bool, animated: Bool) {
+        // A native swipe also puts the cell into editing (showing its "delete confirmation"),
+        // which mustn't read as multi-select.
+        let isMultiSelecting = editing && !showingDeleteConfirmation && enclosingTableView?.isEditing == true
         super.setEditing(false, animated: animated)
-        isMultiSelectEnabled = editing
+        isMultiSelectEnabled = isMultiSelecting
 
         if !managesOwnSelectControl {
-            shouldShowSelect = editing
+            shouldShowSelect = isMultiSelecting
         }
-        if editing {
+        if isMultiSelecting {
             hideSwipe(animated: true)
         } else {
             showTick = false
         }
         accessibilityLabel = labelForAccessibility(episode: episode)
+    }
+
+    private var enclosingTableView: UITableView? {
+        var view = superview
+        while let current = view, !(current is UITableView) {
+            view = current.superview
+        }
+        return view as? UITableView
+    }
+
+    /// Fork: episode rows swipe natively (the table's `UISwipeActionsConfiguration`s) everywhere
+    /// except the always-editing Up Next table, where UIKit offers no swipes and SwipeCellKit
+    /// still drives them. SwipeCellKit attaches its pan and tap straight to the cell, so with no
+    /// SwipeCellKit `delegate` they stand down and leave the gesture to the table.
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if delegate == nil, gestureRecognizer.view === self {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     override func layoutSubviews() {

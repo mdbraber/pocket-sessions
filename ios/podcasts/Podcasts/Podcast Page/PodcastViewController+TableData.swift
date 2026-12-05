@@ -164,7 +164,6 @@ extension PodcastViewController: UITableViewDataSource, UITableViewDelegate {
                 // On the podcast's Session tab, the play button joins the session (like tapping the row).
                 cell.playInSession = (showingSession ? podcast.flatMap { SessionStore.shared.session(forPodcast: $0.uuid) } : nil)
 
-                cell.delegate = self
                 cell.populateFrom(episode: listEpisode.episode, tintColor: podcast?.iconTintColor(), podcastUuid: podcast?.uuid, listUuid: listUuid)
                 // The green in-this-session mini icon — Episodes and Inbox lists only
                 // (Session rows are all members by definition, so the badge is redundant there).
@@ -599,17 +598,23 @@ extension PodcastViewController: UITableViewDataSource, UITableViewDelegate {
         }
     }
 
-    /// The episode cells swipe with SwipeCellKit, the bookmarks use the table's own swipe actions
     func tableView(_ tableView: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard currentViewMode == .bookmarks else { return nil }
-
-        return bookmarkList?.swipeActionsConfiguration(for: .leading, at: indexPath)
+        swipeActionsConfiguration(for: .leading, at: indexPath)
     }
 
     func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard currentViewMode == .bookmarks else { return nil }
+        swipeActionsConfiguration(for: .trailing, at: indexPath)
+    }
 
-        return bookmarkList?.swipeActionsConfiguration(for: .trailing, at: indexPath)
+    private func swipeActionsConfiguration(for edge: HorizontalEdge, at indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        switch currentViewMode {
+        case .episodes:
+            return episodeSwipeActionsConfiguration(for: edge, at: indexPath)
+        case .bookmarks:
+            return bookmarkList?.swipeActionsConfiguration(for: edge, at: indexPath)
+        case .youMightLike:
+            return nil
+        }
     }
 
     // MARK: - Fork: Reorder Episodes mode (drag grips)
@@ -626,10 +631,11 @@ extension PodcastViewController: UITableViewDataSource, UITableViewDelegate {
         lineupReorderTarget(from: sourceIndexPath, proposed: proposedDestinationIndexPath)
     }
 
-    /// Never the built-in delete circle: swipes are SwipeCellKit's, and in reorder mode the grip is
-    /// the whole point.
+    /// Never the built-in delete circle while editing: in reorder mode the grip is the whole point,
+    /// and in multi-select the tick is. Outside editing the style has to allow editing, or UIKit
+    /// won't offer the rows' swipe actions.
     func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
-        .none
+        tableView.isEditing ? .none : .delete
     }
 
     func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool {

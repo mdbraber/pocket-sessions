@@ -184,7 +184,6 @@ extension PlaylistDetailViewController: UITableViewDataSource {
             // Session lineup rows: the play button joins the session (like tapping the row).
             cell.playInSession = (viewModel.usesTriageTabs && viewModel.selectedTriageTab == .lineup)
                 ? (viewModel.session ?? viewModel.lensSession) : nil
-            cell.delegate = self
             if let listEpisode = itemAtRow as? ListEpisode {
                 cell.populateFrom(episode: listEpisode.episode, tintColor: nil, playlistUuid: viewModel.playlist.uuid)
                 // The green in-this-session mini icon, on Episodes/Inbox rows only. On the
@@ -287,11 +286,11 @@ extension PlaylistDetailViewController: UITableViewDelegate {
         lineupReorderTarget(from: sourceIndexPath, proposed: proposedDestinationIndexPath)
     }
 
-    /// Never the built-in delete circle: swipes are SwipeCellKit's, and in reorder mode the grip is
-    /// the whole point — a red circle would push every row in and make the list look like it's
-    /// about to lose something.
+    /// Never the built-in delete circle while editing: in reorder mode the grip is the whole point,
+    /// and in multi-select the tick is. Outside editing the style has to allow editing, or UIKit
+    /// won't offer the rows' swipe actions.
     func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
-        .none
+        tableView.isEditing ? .none : .delete
     }
 
     func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool {

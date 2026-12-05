@@ -2,6 +2,51 @@ import UIKit
 import PocketCastsDataModel
 import SwipeCellKit
 
+/// Fork: one triage swipe action, independent of how it's presented: episode lists show it
+/// as a native `UIContextualAction`, the always-editing Up Next table (where UIKit offers no
+/// swipes) as a SwipeCellKit `SwipeAction`. Either way the swipe closes after `handler` runs.
+struct TriageSwipe {
+    let image: UIImage?
+    let backgroundColor: UIColor
+    let accessibilityLabel: String
+    let handler: () -> Void
+
+    func contextualAction() -> UIContextualAction {
+        let action = UIContextualAction(style: .normal, title: nil) { _, _, completion in
+            handler()
+            completion(true)
+        }
+        action.image = image
+        action.backgroundColor = backgroundColor
+        action.accessibilityLabel = accessibilityLabel
+        return action
+    }
+
+    func swipeKitAction() -> SwipeAction {
+        let action = SwipeAction(style: .default, title: nil) { action, _ in
+            handler()
+            // Closes the swipe after a full-swipe expansion; without it the cell hangs open
+            // when the row doesn't get deleted.
+            action.fulfill(with: .reset)
+        }
+        action.image = image
+        action.backgroundColor = backgroundColor
+        action.accessibilityLabel = accessibilityLabel
+        action.hidesWhenSelected = true
+        return action
+    }
+}
+
+extension Array where Element == TriageSwipe {
+    /// The native configuration. `fullSwipe: false` keeps a long swipe from firing the
+    /// edge action (the Inbox's trailing side, where it would be Remove).
+    func configuration(fullSwipe: Bool = true) -> UISwipeActionsConfiguration {
+        let configuration = UISwipeActionsConfiguration(actions: map { $0.contextualAction() })
+        configuration.performsFirstActionWithFullSwipe = fullSwipe
+        return configuration
+    }
+}
+
 /// Fork: the one triage swipe vocabulary, used by every inbox surface.
 /// Left: Add to Session (green) · Add to… (green, a picker). Right: Remove Session
 /// (red) · Archive · Mark as (Un)Seen (blue). All state-aware.
@@ -22,20 +67,16 @@ enum TriageSwipes {
                             canAddToSession: Bool = true,
                             presenting: UIViewController,
                             source: String = "swipe",
-                            addToSession: @escaping () -> Void) -> [SwipeAction] {
-        var leading = [SwipeAction]()
+                            addToSession: @escaping () -> Void) -> [TriageSwipe] {
+        var leading = [TriageSwipe]()
         if canAddToSession, !inLocalSession {
-            let add = SwipeAction(style: .default, title: nil) { _, _ in
-                addToSession()
-            }
-            add.image = sessionAddImage
-            add.backgroundColor = addToSessionGreen // deeper session green
-            add.accessibilityLabel = L10n.playlistAddToLineup
-            add.hidesWhenSelected = true
-            leading.append(add)
+            leading.append(TriageSwipe(image: sessionAddImage,
+                                       backgroundColor: addToSessionGreen, // deeper session green
+                                       accessibilityLabel: L10n.playlistAddToLineup,
+                                       handler: addToSession))
         }
 
-        return leading + [addToAction(for: episode, presenting: presenting, source: source)]
+        return leading + [addToSwipe(for: episode, presenting: presenting, source: source)]
     }
 
     /// "Add to…" — the shared second left-swipe action, everywhere. It never acts
@@ -45,14 +86,17 @@ enum TriageSwipes {
     /// - Parameter onPlaylistChooser: overrides how the manual-playlist chooser is
     ///   opened (the Up Next screen has to dismiss itself first); by default the
     ///   standard `NavigationManager` route is used.
-    static func addToAction(for episode: BaseEpisode,
-                            presenting: UIViewController,
-                            source: String = "swipe",
-                            themeOverride: Theme.ThemeType? = nil,
-                            onPlaylistChooser: (() -> Void)? = nil) -> SwipeAction {
+    static func addToSwipe(for episode: BaseEpisode,
+                           presenting: UIViewController,
+                           source: String = "swipe",
+                           themeOverride: Theme.ThemeType? = nil,
+                           onPlaylistChooser: (() -> Void)? = nil) -> TriageSwipe {
         let uuid = episode.uuid
-        let action = SwipeAction(style: .default, title: nil) { [weak presenting] action, _ in
-            action.fulfill(with: .reset)
+        // White glyph on the blue, matching the "Add to Session" icon (the asset is
+        // otherwise its own colour).
+        return TriageSwipe(image: UIImage(named: "plus-circle")?.withRenderingMode(.alwaysTemplate).withTintColor(.white, renderingMode: .alwaysOriginal),
+                           backgroundColor: addToPickerBlue,
+                           accessibilityLabel: L10n.swipeAddTo) { [weak presenting] in
             guard let presenting else { return }
             presentAddToPicker(episodeUuid: uuid,
                                presenting: presenting,
@@ -60,13 +104,15 @@ enum TriageSwipes {
                                themeOverride: themeOverride,
                                onPlaylistChooser: onPlaylistChooser)
         }
-        // White glyph on the green, matching the "Add to Session" icon (the asset is
-        // otherwise its own colour, which muddies the lighter green).
-        action.image = UIImage(named: "plus-circle")?.withRenderingMode(.alwaysTemplate).withTintColor(.white, renderingMode: .alwaysOriginal)
-        action.backgroundColor = addToPickerBlue
-        action.accessibilityLabel = L10n.swipeAddTo
-        action.hidesWhenSelected = true
-        return action
+    }
+
+    /// `addToSwipe` for the SwipeCellKit-driven Up Next table.
+    static func addToAction(for episode: BaseEpisode,
+                            presenting: UIViewController,
+                            source: String = "swipe",
+                            themeOverride: Theme.ThemeType? = nil,
+                            onPlaylistChooser: (() -> Void)? = nil) -> SwipeAction {
+        addToSwipe(for: episode, presenting: presenting, source: source, themeOverride: themeOverride, onPlaylistChooser: onPlaylistChooser).swipeKitAction()
     }
 
     private static func presentAddToPicker(episodeUuid uuid: String,
@@ -171,77 +217,59 @@ enum TriageSwipes {
         return image.withRenderingMode(.alwaysTemplate)
     }
 
-    static func rightActions(for episode: BaseEpisode, inLocalSession: Bool = false, removeLabel: String = L10n.sessionRemoveFrom, removeImage: UIImage? = nil, removeFromSession: @escaping () -> Void = {}, reload: @escaping () -> Void) -> [SwipeAction] {
-        var actions = [SwipeAction]()
+    static func rightActions(for episode: BaseEpisode, inLocalSession: Bool = false, removeLabel: String = L10n.sessionRemoveFrom, removeImage: UIImage? = nil, removeFromSession: @escaping () -> Void = {}, reload: @escaping () -> Void) -> [TriageSwipe] {
+        var actions = [TriageSwipe]()
 
         // Remove from Session (red) leads the trailing swipe when the episode is in this page's session.
         if inLocalSession {
-            let remove = SwipeAction(style: .default, title: nil) { _, _ in
-                removeFromSession()
-            }
-            remove.image = (removeImage ?? sessionRemoveImage())?.withTintColor(.white, renderingMode: .alwaysOriginal)
-            remove.backgroundColor = ThemeColor.support05() // red
-            remove.accessibilityLabel = removeLabel
-            remove.hidesWhenSelected = true
-            actions.append(remove)
+            actions.append(TriageSwipe(image: (removeImage ?? sessionRemoveImage())?.withTintColor(.white, renderingMode: .alwaysOriginal),
+                                       backgroundColor: ThemeColor.support05(), // red
+                                       accessibilityLabel: removeLabel,
+                                       handler: removeFromSession))
         }
 
         // Mutations always load a FRESH episode object: the table's cached one must
         // keep its old values so the diff-reload actually sees a change and redraws
-        // the cell. fulfill(.reset) closes the swipe after a full-swipe expansion —
-        // without it the cell hangs open when the row doesn't get deleted.
+        // the cell.
         if let episode = episode as? Episode {
-            let uuid = episode.uuid
-            if episode.archived {
-                let unarchive = SwipeAction(style: .default, title: nil) { action, _ in
-                    if let fresh = DataManager.shared.findEpisode(uuid: uuid) {
-                        EpisodeManager.unarchiveEpisode(episode: fresh, fireNotification: true)
-                    }
-                    reload()
-                    action.fulfill(with: .reset)
-                }
-                unarchive.image = UIImage(named: "list_unarchive")
-                unarchive.backgroundColor = ThemeColor.support06()
-                unarchive.accessibilityLabel = L10n.unarchive
-                unarchive.hidesWhenSelected = true
-                actions.append(unarchive)
-            } else {
-                let archive = SwipeAction(style: .default, title: nil) { action, _ in
-                    if let fresh = DataManager.shared.findEpisode(uuid: uuid) {
-                        EpisodeManager.archiveEpisode(episode: fresh, fireNotification: true)
-                    }
-                    reload()
-                    action.fulfill(with: .reset)
-                }
-                archive.image = UIImage(named: "list_archive")
-                archive.backgroundColor = ThemeColor.support06()
-                archive.accessibilityLabel = L10n.archive
-                archive.hidesWhenSelected = true
-                actions.append(archive)
-            }
+            actions.append(archiveToggle(for: episode, reload: reload))
         }
 
         actions.append(seenToggle(for: episode, reload: reload))
         return actions
     }
 
-    static func seenToggle(for episode: BaseEpisode, reload: @escaping () -> Void) -> SwipeAction {
+    /// Archive, or Unarchive for an archived episode.
+    static func archiveToggle(for episode: Episode, reload: @escaping () -> Void) -> TriageSwipe {
+        let uuid = episode.uuid
+        let archived = episode.archived
+        return TriageSwipe(image: UIImage(named: archived ? "list_unarchive" : "list_archive"),
+                           backgroundColor: ThemeColor.support06(),
+                           accessibilityLabel: archived ? L10n.unarchive : L10n.archive) {
+            if let fresh = DataManager.shared.findEpisode(uuid: uuid) {
+                if archived {
+                    EpisodeManager.unarchiveEpisode(episode: fresh, fireNotification: true)
+                } else {
+                    EpisodeManager.archiveEpisode(episode: fresh, fireNotification: true)
+                }
+            }
+            reload()
+        }
+    }
+
+    static func seenToggle(for episode: BaseEpisode, reload: @escaping () -> Void) -> TriageSwipe {
         let uuid = episode.uuid
         let unseen = InboxManager.shared.isUnseen(episodeUuid: uuid)
-        let seen = SwipeAction(style: .default, title: nil) { action, _ in
+        return TriageSwipe(image: seenImage(for: episode),
+                           backgroundColor: ThemeColor.support01(), // blue, echoing the unread dot
+                           accessibilityLabel: unseen ? L10n.episodeMarkSeen : L10n.episodeMarkUnseen) {
             if unseen {
                 InboxManager.shared.markSeen(episodeUuids: [uuid])
             } else {
                 InboxManager.shared.markUnseen(episodeUuids: [uuid])
             }
             reload()
-            action.fulfill(with: .reset)
         }
-        seen.image = seenImage(for: episode)
-        seen.backgroundColor = ThemeColor.support01() // blue, echoing the unread dot
-        seen.accessibilityLabel = unseen ? L10n.episodeMarkSeen : L10n.episodeMarkUnseen
-        seen.hidesWhenSelected = true
-        return seen
     }
 
     /// The seen iconography, everywhere — blue, a circle echoing the unread dot: a filled circle when

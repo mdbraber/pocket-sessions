@@ -3,7 +3,6 @@ import SwiftUI
 import PocketCastsDataModel
 import PocketCastsServer
 import PocketCastsUtils
-import SwipeCellKit
 
 /// Fork: the global Inbox tab — one triage stream of newly-arrived episodes. Tap opens
 /// the episode card (never plays); swipes queue, shelve, keep, or archive. Decisive
@@ -11,7 +10,7 @@ import SwipeCellKit
 /// Episode search under the counts line, and a ⋯ options button mirroring the playlist
 /// page's: Chromecast, multi-select, grouping (release-date buckets by default),
 /// download all, archive all.
-class InboxViewController: PCViewController, UITableViewDataSource, UITableViewDelegate, SwipeTableViewCellDelegate {
+class InboxViewController: PCViewController, UITableViewDataSource, UITableViewDelegate {
     private static let episodeCellId = "EpisodeCell"
     private static let groupByKey = "SJInboxGroupBy"
     private static let groupLimitKey = "SJInboxGroupLimit"
@@ -598,7 +597,6 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
         }
 
         let cell = tableView.dequeueReusableCell(withIdentifier: Self.episodeCellId, for: indexPath) as! EpisodeCell
-        cell.delegate = self
         cell.populateFrom(episode: episode, tintColor: nil)
         // The Inbox has no session of its own, so an in-session episode resolves as "other
         // session". The Up Next indicator is set automatically by populateFrom.
@@ -723,41 +721,36 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
 
     // MARK: - Swipes
 
-    func tableView(_ tableView: UITableView, editActionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> [SwipeAction]? {
+    func tableView(_ tableView: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard !isMultiSelectEnabled, let episode = episode(at: indexPath) else { return nil }
 
-        switch orientation {
-        case .left:
-            return TriageSwipes.leftActions(for: episode, inLocalSession: false, presenting: self, source: "inbox", addToSession: { [weak self] in
-                guard let self, let episode = episode as? Episode else { return }
-                SessionManager.shared.addToSessions(episodeUuids: [episode.uuid], preferred: nil, presenting: self) { landed in
-                    guard !landed.isEmpty else { return }
-                    // It stays in the Inbox (now with the session badge) until marked seen.
-                    let names = landed.compactMap { SessionManager.shared.store(for: $0)?.playlistName }
-                    Toast.show(L10n.inboxShelvedToast(names.joined(separator: ", ")))
-                }
-            })
-        case .right:
-            // Remove (red) leads when the episode is in a session or Up Next: from all sessions,
-            // from Up Next, or — when it's in both — a choice.
-            let inSession = isInAnySession(episode)
-            let inUpNext = PlaybackManager.shared.inUpNext(episode: episode)
-            let upNextOnly = inUpNext && !inSession
-            return TriageSwipes.rightActions(
-                for: episode,
-                inLocalSession: inSession || inUpNext,
-                removeLabel: upNextOnly ? L10n.removeFromUpNext : (inUpNext ? L10n.remove : L10n.sessionRemoveFromAll),
-                removeImage: upNextOnly ? UIImage(named: "episode-removenext") : nil,
-                removeFromSession: { [weak self] in self?.removeFromSwipe(episode) },
-                reload: { [weak self] in self?.reloadData() }
-            )
-        }
+        return TriageSwipes.leftActions(for: episode, inLocalSession: false, presenting: self, source: "inbox", addToSession: { [weak self] in
+            guard let self, let episode = episode as? Episode else { return }
+            SessionManager.shared.addToSessions(episodeUuids: [episode.uuid], preferred: nil, presenting: self) { landed in
+                guard !landed.isEmpty else { return }
+                // It stays in the Inbox (now with the session badge) until marked seen.
+                let names = landed.compactMap { SessionManager.shared.store(for: $0)?.playlistName }
+                Toast.show(L10n.inboxShelvedToast(names.joined(separator: ", ")))
+            }
+        }).configuration()
     }
 
-    func tableView(_ tableView: UITableView, editActionsOptionsForRowAt indexPath: IndexPath, for orientation: SwipeActionsOrientation) -> SwipeOptions {
-        var options = SwipeOptions()
-        options.expansionStyle = orientation == .left ? .selection : .none
-        return options
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !isMultiSelectEnabled, let episode = episode(at: indexPath) else { return nil }
+
+        // Remove (red) leads when the episode is in a session or Up Next: from all sessions,
+        // from Up Next, or — when it's in both — a choice.
+        let inSession = isInAnySession(episode)
+        let inUpNext = PlaybackManager.shared.inUpNext(episode: episode)
+        let upNextOnly = inUpNext && !inSession
+        return TriageSwipes.rightActions(
+            for: episode,
+            inLocalSession: inSession || inUpNext,
+            removeLabel: upNextOnly ? L10n.removeFromUpNext : (inUpNext ? L10n.remove : L10n.sessionRemoveFromAll),
+            removeImage: upNextOnly ? UIImage(named: "episode-removenext") : nil,
+            removeFromSession: { [weak self] in self?.removeFromSwipe(episode) },
+            reload: { [weak self] in self?.reloadData() }
+        ).configuration(fullSwipe: false) // a long swipe here never fires Remove
     }
 }
 
