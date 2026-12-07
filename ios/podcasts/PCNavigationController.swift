@@ -28,6 +28,16 @@ class PCNavigationController: UINavigationController, UIGestureRecognizerDelegat
         NotificationCenter.default.removeObserver(self)
     }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        // Fork: iOS 26's full-width back swipe wins over a row's swipe to the right, so on any
+        // pushed list (a podcast, a playlist, Downloads…) that swipe went back instead of opening
+        // the row's leading actions. Going back stays on the screen-edge swipe.
+        if #available(iOS 26, *) {
+            interactiveContentPopGestureRecognizer?.isEnabled = false
+        }
+    }
+
     override func setNavigationBarHidden(_ hidden: Bool, animated: Bool) {
         super.setNavigationBarHidden(hidden, animated: animated)
         enableInteractivePopGestureWorkaround()

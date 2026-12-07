@@ -314,6 +314,8 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
 
     override func awakeFromNib() {
         super.awakeFromNib()
+        // SwipeCellKit adds its pan and tap to the cell during init; nothing else has yet.
+        swipeKitRecognizers = gestureRecognizers ?? []
 
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: EpisodeCell, _) in
             view.updateSize()
@@ -384,17 +386,23 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
 
     /// Fork: episode rows swipe natively (the table's `UISwipeActionsConfiguration`s) everywhere
     /// except the always-editing Up Next table, where UIKit offers no swipes and SwipeCellKit
-    /// still drives them. SwipeCellKit attaches its pan and tap straight to the cell, so with no
-    /// SwipeCellKit `delegate` they stand down and leave the gesture to the table.
-    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if delegate == nil, gestureRecognizer.view === self {
-            return false
+    /// still drives them (its host sets the SwipeCellKit `delegate`). SwipeCellKit's pan and tap
+    /// are the recognizers the cell carries from init (captured in `awakeFromNib`). Without a
+    /// delegate they have to be switched off, not just refused: the pan still begins, finds no
+    /// actions and does nothing, and by beginning it takes the drag from the table's own swipe.
+    private var swipeKitRecognizers: [UIGestureRecognizer] = []
+
+    private func updateSwipeKitRecognizers() {
+        let enabled = delegate != nil
+        for recognizer in swipeKitRecognizers where recognizer.isEnabled != enabled {
+            recognizer.isEnabled = enabled
         }
-        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Hosts set (or don't set) `delegate` after dequeue; a laid-out row has its answer.
+        updateSwipeKitRecognizers()
         layoutActiveProgress()
 
         // Fork: in the always-editing Up Next / session table UIKit auto-toggles `isMultiSelectEnabled`
