@@ -118,7 +118,7 @@ final class FilterPresetStore {
         let seeded = queue.sync { Set(document.seededBuiltInUuids) }
         let builtIns = FilterPreset.builtIns
         guard builtIns.contains(where: { !seeded.contains($0.uuid) }) else { return }
-        mutate { document in
+        mutate(notify: false) { document in
             for (index, builtIn) in builtIns.enumerated() where !seeded.contains(builtIn.uuid) {
                 if document.presets.contains(where: { $0.uuid == builtIn.uuid }) { continue }
                 let predecessor = builtIns[..<index].last { previous in document.presets.contains { $0.uuid == previous.uuid } }
@@ -191,7 +191,9 @@ final class FilterPresetStore {
 
     // MARK: - Persistence
 
-    private func mutate(_ block: (inout Document) -> Void) {
+    /// `notify: false` is for the seeding `init` runs: nothing can have read the store before it
+    /// exists, and an observer reading `shared` from inside its own one-time initialization traps.
+    private func mutate(notify: Bool = true, _ block: (inout Document) -> Void) {
         queue.sync {
             let old = document
             block(&document)
@@ -200,7 +202,9 @@ final class FilterPresetStore {
                 handler(FilterPresetStoreSnapshot(document: old), FilterPresetStoreSnapshot(document: document))
             }
         }
-        NotificationCenter.postChangedWithoutBlocking(Self.changed)
+        if notify {
+            NotificationCenter.postChangedWithoutBlocking(Self.changed)
+        }
     }
 
     private func load() {
