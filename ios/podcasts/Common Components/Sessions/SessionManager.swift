@@ -603,6 +603,7 @@ class SessionManager {
                 autoAdd: session.autoAdd,
                 autoFill: session.autoFill,
                 insertMode: session.insertMode,
+                autoAddInsertMode: session.autoAddInsertMode,
                 lastInsertedUuid: session.lastInsertedUuid,
                 lastUsed: session.lastUsed,
                 pinnedEpisodeUuids: session.pinnedEpisodeUuids,
@@ -731,7 +732,8 @@ class SessionManager {
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.episodePlayStatusChanged)
     }
 
-    /// Inserts episodes at the session's insert marker. Adding means intent to play,
+    /// Inserts episodes where the session says: your own adds (`pinning`) at Position in Session,
+    /// automatic ones at the auto-add position (top or bottom). Adding means intent to play,
     /// so archived episodes come back out of the archive on the way in (otherwise the
     /// decisive-action sweep would immediately remove them from the store again).
     ///
@@ -747,10 +749,14 @@ class SessionManager {
         // One atomic transaction (read current order → insert at the session's marker → rewrite →
         // denormalize title/podcast → mark for sync), replacing the former read + add() + setCustomOrder
         // trio whose separate statements left a lost-update window for a concurrent reconcile/add.
-        let insertMode = PlaylistInsertMode(rawValue: session.insertMode) ?? .top
+        // Your own adds (`pinning`) follow Position in Session, including the After/Before Last
+        // Added chain; automatic ones (auto-add, gathers, mirrors, merges) go on top or at the
+        // bottom and leave the chain's anchor alone.
+        let fresh = SessionStore.shared.session(uuid: session.uuid) ?? session
+        let insertMode = pinning ? (PlaylistInsertMode(rawValue: fresh.insertMode) ?? .top) : fresh.autoAddPosition
         // While this lineup is the active session, nothing lands above its current episode.
         let head = Settings.playbackSession?.uuid == store.uuid ? Settings.playbackSessionLastEpisodeUuid : nil
-        DataManager.shared.insertSessionMembers(episodeUuids: episodeUuids, insertMode: insertMode, anchorUuid: session.lastInsertedUuid, below: head, for: store)
+        DataManager.shared.insertSessionMembers(episodeUuids: episodeUuids, insertMode: insertMode, anchorUuid: pinning ? fresh.lastInsertedUuid : "", below: head, for: store)
         markStoreChanged(store)
 
         // Adding to a session — automatic or your own — leaves the episode in the Inbox (with its
@@ -768,9 +774,9 @@ class SessionManager {
 
         // One transaction, re-reading the live row: sets lastInserted and (optionally) the pins
         // together — no stale-copy clobber, and one save + cloud diff instead of upsert-then-pin.
-        SessionStore.shared.mutateSession(session) { updated in
-            if let last = episodeUuids.last { updated.lastInsertedUuid = last }
-            if pinning {
+        if pinning {
+            SessionStore.shared.mutateSession(session) { updated in
+                if let last = episodeUuids.last { updated.lastInsertedUuid = last }
                 updated.pinnedEpisodeUuids.append(contentsOf: episodeUuids.filter { !updated.pinnedEpisodeUuids.contains($0) })
             }
         }

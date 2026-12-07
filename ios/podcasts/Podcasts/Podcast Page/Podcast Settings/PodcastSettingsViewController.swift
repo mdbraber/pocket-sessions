@@ -10,7 +10,7 @@ class PodcastSettingsViewController: PCViewController {
 
     let debounce = Debounce(delay: Constants.defaultDebounceTime)
 
-    enum TableRow { case autoDownload, notifications, globalInbox, upNext, globalUpNext, upNextPosition, sessionPosition, sessionEpisodeLimit, sessionAutoAdd, sessionGlobalSettings, sessionLinking, playbackEffects, skipFirst, skipLast, autoArchive, inFilters, siriShortcut, unsubscribe, feedError }
+    enum TableRow { case autoDownload, notifications, globalInbox, upNext, globalUpNext, upNextPosition, sessionPosition, sessionAutoAddPosition, sessionEpisodeLimit, sessionAutoAdd, sessionGlobalSettings, sessionLinking, playbackEffects, skipFirst, skipLast, autoArchive, inFilters, siriShortcut, unsubscribe, feedError }
 
     var existingShortcut: Any?
 

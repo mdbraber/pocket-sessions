@@ -2638,6 +2638,12 @@
 /* Fork: section heading on the per-podcast Session page — where adds to the session are placed. */
 "session_position_heading" = "Position in Session";
 
+/* Fork: per-podcast setting row and picker title — where automatically added episodes (auto-add) land in the session: on top or at the bottom. */
+"session_auto_add_position_heading" = "Auto-Add Position";
+
+/* Fork: footer under the per-podcast Session settings, explaining the two position settings. */
+"session_position_footer" = "Auto-added episodes go on top or at the bottom. Position in Session places the episodes you add yourself.";
+
 /* Fork: section heading on the per-podcast Session page — the Up Next <-> Session mirror overrides. */
 "session_linking_heading" = "Session Linking";
 

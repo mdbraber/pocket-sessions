@@ -111,6 +111,17 @@ extension PodcastSettingsViewController: UITableViewDataSource, UITableViewDeleg
             cell.cellSecondaryLabel.text = mode.description
 
             return cell
+        case .sessionAutoAddPosition:
+            // Fork: where auto-added episodes land — top or bottom only; the "last added" chain
+            // belongs to your own adds (Position in Session).
+            let cell = tableView.dequeueReusableCell(withIdentifier: PodcastSettingsViewController.disclosureCellId, for: indexPath) as! DisclosureCell
+            cell.cellLabel.text = L10n.sessionAutoAddPositionHeading
+            cell.setImage(imageName: nil)
+            cell.showSecondaryLabel = true
+            let mode = SessionStore.shared.session(forPodcast: podcast.uuid)?.autoAddPosition ?? .top
+            cell.cellSecondaryLabel.text = mode.description
+
+            return cell
         case .sessionEpisodeLimit:
             let cell = tableView.dequeueReusableCell(withIdentifier: PodcastSettingsViewController.disclosureCellId, for: indexPath) as! DisclosureCell
             cell.cellLabel.text = L10n.sessionEpisodeLimitHeading
@@ -292,6 +303,8 @@ extension PodcastSettingsViewController: UITableViewDataSource, UITableViewDeleg
             navigationController?.pushViewController(globalSettings, animated: true)
         } else if row == .sessionPosition {
             showSessionPositionPicker()
+        } else if row == .sessionAutoAddPosition {
+            showSessionAutoAddPositionPicker()
         } else if row == .sessionEpisodeLimit {
             showSessionEpisodeLimitPicker()
         } else if row == .sessionGlobalSettings {
@@ -387,7 +400,11 @@ extension PodcastSettingsViewController: UITableViewDataSource, UITableViewDeleg
         } else if firstRow == .globalInbox {
             return L10n.inboxPodcastFooter
         } else if firstRow == .sessionAutoAdd {
-            return L10n.settingsSessionLimit(Settings.sessionAutoAddLimit.localized()) + "\n\n" + L10n.sessionEpisodeLimitFooter
+            var footer = L10n.settingsSessionLimit(Settings.sessionAutoAddLimit.localized()) + "\n\n" + L10n.sessionEpisodeLimitFooter
+            if sessionAutoAddOn {
+                footer += "\n\n" + L10n.sessionPositionFooter
+            }
+            return footer
         } else if firstRow == .feedError {
             return L10n.settingsFeedErrorMsg
         } else if firstRow == .autoArchive {
@@ -452,6 +469,21 @@ extension PodcastSettingsViewController: UITableViewDataSource, UITableViewDeleg
             picker.addAction(action: OptionAction(label: mode.description, icon: nil, selected: current == mode) { [weak self] in
                 guard let self, var session = SessionManager.shared.findOrCreateSession(forPodcast: podcast) else { return }
                 session.insertMode = mode.rawValue
+                SessionStore.shared.upsert(session)
+                settingsTable.reloadData()
+            })
+        }
+        picker.present(from: self)
+    }
+
+    /// Fork: where auto-added episodes land in this podcast's session — top or bottom.
+    private func showSessionAutoAddPositionPicker() {
+        let picker = OptionsPicker(title: L10n.sessionAutoAddPositionHeading.localizedUppercase)
+        let current = SessionStore.shared.session(forPodcast: podcast.uuid)?.autoAddPosition ?? .top
+        for mode in [PlaylistInsertMode.top, .bottom] {
+            picker.addAction(action: OptionAction(label: mode.description, icon: nil, selected: current == mode) { [weak self] in
+                guard let self, var session = SessionManager.shared.findOrCreateSession(forPodcast: podcast) else { return }
+                session.autoAddInsertMode = mode.rawValue
                 SessionStore.shared.upsert(session)
                 settingsTable.reloadData()
             })
@@ -584,6 +616,8 @@ extension PodcastSettingsViewController: UITableViewDataSource, UITableViewDeleg
         }
 
         if sessionAutoAddOn, let sessionSection = data.firstIndex(where: { $0.first == .sessionAutoAdd }) {
+            // Right under the switch, like Up Next's position.
+            data[sessionSection].insert(.sessionAutoAddPosition, at: 1)
             data[sessionSection].append(.sessionGlobalSettings)
         }
 

@@ -75,7 +75,13 @@ struct Session: Codable, Equatable, Identifiable {
     /// Fill mode: true (Automatic) lets feeders gather covered episodes into the lineup;
     /// false (Manual) means episodes join ONLY via explicit user adds.
     var autoFill: Bool = true
+    /// Where YOUR adds land (all four `PlaylistInsertMode`s). Automatic adds use `autoAddInsertMode`.
     var insertMode: Int32 = PlaylistInsertMode.top.rawValue
+    /// Fork: where automatic adds land — auto-add, feeder gathers, mirrored queue adds. Only
+    /// `.top` or `.bottom`: a "last added" chain is something you build by hand, so automatic
+    /// adds neither follow nor move `lastInsertedUuid`.
+    var autoAddInsertMode: Int32 = PlaylistInsertMode.top.rawValue
+    /// The last episode YOU added — the anchor for After/Before Last Added.
     var lastInsertedUuid: String = ""
     /// When the session was last the active playback session — the Switch Session
     /// sheet orders by it, latest first.
@@ -109,6 +115,19 @@ struct Session: Codable, Equatable, Identifiable {
 
     var id: String { uuid }
 
+    /// Where automatic adds land: `.top` or `.bottom`.
+    var autoAddPosition: PlaylistInsertMode {
+        Self.autoAddEquivalent(of: autoAddInsertMode)
+    }
+
+    /// The top/bottom side `mode` puts episodes on, for automatic adds.
+    static func autoAddEquivalent(of mode: Int32) -> PlaylistInsertMode {
+        switch PlaylistInsertMode(rawValue: mode) {
+        case .bottom, .beforeLastInserted: return .bottom
+        default: return .top
+        }
+    }
+
     var lineupSortOrder: EpisodeOrder? { lineupSort.flatMap(EpisodeOrder.init(rawValue:)) }
     var lineupGrouping: EpisodeGroupBy { lineupGroupBy.flatMap(EpisodeGroupBy.init(rawValue:)) ?? .none }
     /// Neither sorted nor grouped: the lineup is in the order the user made.
@@ -121,6 +140,7 @@ struct Session: Codable, Equatable, Identifiable {
         autoAdd: Bool = false,
         autoFill: Bool = true,
         insertMode: Int32 = PlaylistInsertMode.top.rawValue,
+        autoAddInsertMode: Int32 = PlaylistInsertMode.top.rawValue,
         lastInsertedUuid: String = "",
         lastUsed: Date? = nil,
         pinnedEpisodeUuids: [String] = [],
@@ -137,6 +157,7 @@ struct Session: Codable, Equatable, Identifiable {
         self.autoAdd = autoAdd
         self.autoFill = autoFill
         self.insertMode = insertMode
+        self.autoAddInsertMode = autoAddInsertMode
         self.lastInsertedUuid = lastInsertedUuid
         self.lastUsed = lastUsed
         self.pinnedEpisodeUuids = pinnedEpisodeUuids
@@ -150,7 +171,7 @@ struct Session: Codable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case uuid, storePlaylistUuid, feeder, autoAdd, autoFill, insertMode, lastInsertedUuid, lastUsed, pinnedEpisodeUuids, sortIndex, lineupSort
-        case lineupGroupBy, lineupGroupReversed, manualLineupOrder, editedAt
+        case lineupGroupBy, lineupGroupReversed, manualLineupOrder, editedAt, autoAddInsertMode
     }
 
     // CRITICAL: same rule as Document.init(from:) — decode every defaulted key with
@@ -168,6 +189,10 @@ struct Session: Codable, Equatable, Identifiable {
         autoAdd = try c.decodeIfPresent(Bool.self, forKey: .autoAdd) ?? false
         autoFill = try c.decodeIfPresent(Bool.self, forKey: .autoFill) ?? true
         insertMode = try c.decodeIfPresent(Int32.self, forKey: .insertMode) ?? PlaylistInsertMode.top.rawValue
+        // Records from before the split carry one mode for every add: auto-adds keep landing on
+        // the same side as before (Bottom and Before Last Added → bottom, the rest → top).
+        autoAddInsertMode = try c.decodeIfPresent(Int32.self, forKey: .autoAddInsertMode)
+            ?? Self.autoAddEquivalent(of: insertMode).rawValue
         lastInsertedUuid = try c.decodeIfPresent(String.self, forKey: .lastInsertedUuid) ?? ""
         lastUsed = try c.decodeIfPresent(Date.self, forKey: .lastUsed)
         pinnedEpisodeUuids = try c.decodeIfPresent([String].self, forKey: .pinnedEpisodeUuids) ?? []

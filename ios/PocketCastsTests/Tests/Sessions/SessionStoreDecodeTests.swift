@@ -88,6 +88,29 @@ final class SessionStoreDecodeTests: XCTestCase {
         XCTAssertEqual(loaded.feeder, .podcast(uuid: "p1"))
     }
 
+    /// A session written before auto-add got its own position keeps auto-adding on the side its one
+    /// mode put episodes: Bottom and Before Last Added → bottom, Top and After Last Added → top.
+    func testMissingAutoAddInsertModeFollowsTheOldMode() throws {
+        let expected: [(PlaylistInsertMode, PlaylistInsertMode)] = [
+            (.top, .top), (.bottom, .bottom), (.afterLastInserted, .top), (.beforeLastInserted, .bottom)
+        ]
+        var sessions = [[String: Any]]()
+        for (old, _) in expected {
+            var session = try json(for: Session(uuid: "s\(old.rawValue)", feeder: .podcast(uuid: "p\(old.rawValue)"), insertMode: old.rawValue))
+            session.removeValue(forKey: "autoAddInsertMode")
+            sessions.append(session)
+        }
+        try write(["sessions": sessions])
+
+        let store = SessionStore(fileURL: fileURL)
+
+        for (old, auto) in expected {
+            let loaded = try XCTUnwrap(store.session(uuid: "s\(old.rawValue)"))
+            XCTAssertEqual(loaded.autoAddPosition, auto, "\(old) should auto-add at \(auto)")
+            XCTAssertEqual(loaded.insertMode, old.rawValue, "your own adds keep their mode")
+        }
+    }
+
     /// A session written before Sort By existed reads as Manual; a set sort survives a reload.
     func testLineupSortDefaultsToManualAndRoundTrips() throws {
         try write(["sessions": [try json(for: Session(uuid: "manual", feeder: .allPodcasts)),
@@ -154,7 +177,8 @@ final class SessionStoreDecodeTests: XCTestCase {
             feeder: .smartPlaylist(uuid: "sp1"),
             autoAdd: true,
             autoFill: false,
-            insertMode: PlaylistInsertMode.top.rawValue,
+            insertMode: PlaylistInsertMode.afterLastInserted.rawValue,
+            autoAddInsertMode: PlaylistInsertMode.bottom.rawValue,
             lastInsertedUuid: "e9",
             lastUsed: Date(timeIntervalSince1970: 1_700_000_000),
             pinnedEpisodeUuids: ["e3", "e7"]

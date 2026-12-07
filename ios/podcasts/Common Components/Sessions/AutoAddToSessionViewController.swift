@@ -70,7 +70,7 @@ class AutoAddToSessionViewController: PCViewController, UITableViewDelegate, UIT
 
         let cell = tableView.dequeueReusableCell(withIdentifier: podcastDisclosureCellId, for: indexPath) as! PodcastDisclosureCell
         let podcast = autoAddPodcasts[indexPath.row]
-        let mode = SessionStore.shared.session(forPodcast: podcast.uuid).flatMap { PlaylistInsertMode(rawValue: $0.insertMode) } ?? .top
+        let mode = SessionStore.shared.session(forPodcast: podcast.uuid)?.autoAddPosition ?? .top
         cell.populate(from: podcast, secondaryText: mode.description)
 
         return cell
@@ -102,8 +102,8 @@ class AutoAddToSessionViewController: PCViewController, UITableViewDelegate, UIT
             }
         } else {
             let podcast = autoAddPodcasts[indexPath.row]
-            let options = OptionsPicker(title: L10n.sessionPositionHeading.localizedUppercase)
-            for mode in PlaylistInsertMode.allCases {
+            let options = OptionsPicker(title: L10n.sessionAutoAddPositionHeading.localizedUppercase)
+            for mode in [PlaylistInsertMode.top, .bottom] {
                 addActionForPodcast(podcast: podcast, mode: mode, to: options)
             }
 
@@ -147,11 +147,13 @@ class AutoAddToSessionViewController: PCViewController, UITableViewDelegate, UIT
         }
     }
 
+    /// Fork: this list sets where AUTO-added episodes land (top or bottom); where your own adds
+    /// land is the session's Position in Session, set on the podcast's settings.
     private func addActionForPodcast(podcast: Podcast, mode: PlaylistInsertMode, to: OptionsPicker) {
-        let currentMode = SessionStore.shared.session(forPodcast: podcast.uuid).flatMap { PlaylistInsertMode(rawValue: $0.insertMode) } ?? .top
+        let currentMode = SessionStore.shared.session(forPodcast: podcast.uuid)?.autoAddPosition ?? .top
         let action = OptionAction(label: mode.description, selected: currentMode == mode) { [weak self] in
             guard var session = SessionStore.shared.session(forPodcast: podcast.uuid) else { return }
-            session.insertMode = mode.rawValue
+            session.autoAddInsertMode = mode.rawValue
             SessionStore.shared.upsert(session)
             self?.mainTable.reloadData()
         }
