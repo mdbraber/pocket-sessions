@@ -44,6 +44,20 @@ class PlaybackManager: ServerPlaybackDelegate {
     private var wasPlayingBeforeInterruption = false
     private let aboutToPlay = Mutex(false)
 
+    /// Fork: when playback was last asked to start. A tapped episode can spend seconds loading or
+    /// buffering with `isPlaying` still false, and follow-playback sync must not mistake that for
+    /// an idle device and swap in another device's session (which stops the tapped episode).
+    private let lastPlayRequest = Mutex<Date?>(nil)
+    private static let playStartGracePeriod: TimeInterval = 20
+
+    /// Fork: true while playback is starting or running — playing, buffering, or asked to play
+    /// within the last `playStartGracePeriod` seconds. Remote session pointers wait until this clears.
+    var isPlayingOrStarting: Bool {
+        if isPlaying || isBuffering { return true }
+        guard let requested = lastPlayRequest.value else { return false }
+        return Date().timeIntervalSince(requested) < Self.playStartGracePeriod
+    }
+
     private let shouldDeactivateSession = Mutex(false)
     private var haveCalledPlayerLoad = false
 
@@ -179,6 +193,7 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// episode (pausing an active session) even when that session also holds it.
     func load(episode: BaseEpisode, autoPlay: Bool, overrideUpNext: Bool, saveCurrentEpisode: Bool = true, fromUpNext: Bool = false, completion: (() -> Void)? = nil) {
         FileLog.shared.addMessage("Loading \(episode.displayableTitle()) with UUID \(episode.uuid) autoPlay \(autoPlay) overrideUpNext: \(overrideUpNext)")
+        if autoPlay { lastPlayRequest.value = Date() }
 
         // Fork: decided before the framing changes below — the interrupted episode's row stays in
         // Up Next when it's a genuine queue entry, and goes when it was only parked by a session.
@@ -343,6 +358,7 @@ class PlaybackManager: ServerPlaybackDelegate {
         }
 
         aboutToPlay.value = true
+        lastPlayRequest.value = Date()
 
         if playerSwitchRequired {
             load(episode: currEpisode, autoPlay: false, overrideUpNext: false)

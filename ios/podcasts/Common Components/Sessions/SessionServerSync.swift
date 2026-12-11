@@ -175,7 +175,10 @@ final class SessionServerSync {
         DispatchQueue.main.async {
             // Recorded only once we're actually allowed to act, so a pointer that
             // arrives mid-playback is retried on a later fetch instead of lost.
-            guard !PlaybackManager.shared.isPlaying,
+            // Fork: "not playing" must also exclude a tapped episode that is still loading or
+            // buffering — adopting then loads the session's episode paused over it, so the tap
+            // seems to play briefly (or not at all) until play is pressed again.
+            guard !PlaybackManager.shared.isPlayingOrStarting,
                   updatedAt > UserDefaults.standard.object(forKey: self.playbackAppliedAtKey) as? Int64 ?? 0 else { return }
             UserDefaults.standard.set(updatedAt, forKey: self.playbackAppliedAtKey)
 
