@@ -4,7 +4,8 @@ import PocketCastsDataModel
 import CoreMedia
 
 extension CarPlaySceneDelegate {
-    func convertToListItems(episodes: [BaseEpisode], showArtwork: Bool, playlist: AutoplayHelper.Playlist?, session: Session? = nil) -> [CPListItem] {
+    func convertToListItems(episodes: [BaseEpisode], showArtwork: Bool, playlist: AutoplayHelper.Playlist?, session: Session? = nil, tapMode: CarPlayEpisodeTapMode? = nil) -> [CPListItem] {
+        let archiveMode = tapMode?.mode == .archive
         var items = [CPListItem]()
         for episode in episodes {
             let artwork = showArtwork ? CarPlayImageHelper.image(for: episode) : nil
@@ -43,8 +44,20 @@ extension CarPlaySceneDelegate {
 
             item.isPlaying = PlaybackManager.shared.isCurrentEpisode(uuid: episode.uuid)
 
+            // Fork: in Archive mode the trailing image says what a tap will do (it takes
+            // priority over the cloud). Files can't be archived, so their rows are dimmed.
+            if archiveMode {
+                if let episode = episode as? Episode {
+                    item.setAccessoryImage(UIImage(systemName: episode.archived ? "tray.and.arrow.up" : "archivebox"))
+                } else {
+                    item.isEnabled = false
+                }
+            }
+
             item.handler = { [weak self] _, completion in
-                if let session {
+                if tapMode?.mode == .archive {
+                    self?.toggleArchive(episode)
+                } else if let session {
                     self?.playEpisodeInSession(episode, session: session)
                 } else {
                     self?.episodeTapped(episode, playlist: playlist)
@@ -56,6 +69,21 @@ extension CarPlaySceneDelegate {
         }
 
         return items
+    }
+
+    /// Fork: Archive-mode tap. Archives the episode (which also drops it from Up Next and
+    /// stops it if it's playing, as on the phone); an already archived one is unarchived,
+    /// so a mistaken tap on a list that still shows it can be undone.
+    func toggleArchive(_ episode: BaseEpisode) {
+        // The row may have been built before the last change, so act on the stored state.
+        guard let episode = DataManager.shared.findEpisode(uuid: episode.uuid) else { return }
+        AnalyticsEpisodeHelper.shared.currentSource = .carPlay
+
+        if episode.archived {
+            EpisodeManager.unarchiveEpisode(episode: episode, fireNotification: true)
+        } else {
+            EpisodeManager.archiveEpisode(episode: episode, fireNotification: true)
+        }
     }
 
     func convertPodcastToListItem(_ podcast: Podcast) -> CPListItem {

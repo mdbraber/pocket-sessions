@@ -105,11 +105,12 @@ extension CarPlaySceneDelegate {
     /// The session's full episode list: a "Play Session" row that hands playback to this
     /// session's world, then its episodes (tapping one plays it within the session).
     private func sessionEpisodesTapped(session: Session, store: EpisodeFilter) {
-        let listTemplate = CarPlayListData.template(title: store.playlistName, emptyTitle: L10n.sessionEmptyToast) { [weak self] in
+        let tapMode = CarPlayEpisodeTapMode()
+        let listTemplate = CarPlayListData.template(title: store.playlistName, emptyTitle: L10n.sessionEmptyToast, tapMode: tapMode) { [weak self] in
             guard let self else { return nil }
 
             let episodes: [BaseEpisode] = DataManager.shared.playlistEpisodes(for: store, limit: Constants.Limits.maxCarplayItems)
-            let episodeItems = self.convertToListItems(episodes: episodes, showArtwork: true, playlist: .filter(uuid: store.uuid), session: session)
+            let episodeItems = self.convertToListItems(episodes: episodes, showArtwork: true, playlist: .filter(uuid: store.uuid), session: session, tapMode: tapMode)
 
             // "Play Session" only offers a switch — once this session already owns playback
             // there is nothing to switch to, so the row hides.

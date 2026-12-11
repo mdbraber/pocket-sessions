@@ -69,7 +69,8 @@ extension CarPlaySceneDelegate {
     }
 
     func filesTapped() {
-        pushEpisodeList(title: L10n.files, emptyTitle: L10n.fileUploadNoFilesTitle, showArtwork: true, playlist: .files) { () -> [BaseEpisode] in
+        // Uploaded files can't be archived, so this list has no Play/Archive switch.
+        pushEpisodeList(title: L10n.files, emptyTitle: L10n.fileUploadNoFilesTitle, showArtwork: true, playlist: .files, allowsArchiveMode: false) { () -> [BaseEpisode] in
             let sortBy = UploadedSort(rawValue: Settings.userEpisodeSortBy) ?? UploadedSort.newestToOldest
             return DataManager.shared.allUserEpisodes(sortedBy: sortBy)
         }
@@ -144,12 +145,13 @@ extension CarPlaySceneDelegate {
         itemList.append(item)
     }
 
-    private func pushEpisodeList(title: String, emptyTitle: String, showArtwork: Bool, playlist: AutoplayHelper.Playlist?, episodeLoader: @escaping (() -> [BaseEpisode])) {
-        let listTemplate = CarPlayListData.template(title: title, emptyTitle: emptyTitle) { [weak self] in
+    private func pushEpisodeList(title: String, emptyTitle: String, showArtwork: Bool, playlist: AutoplayHelper.Playlist?, allowsArchiveMode: Bool = true, episodeLoader: @escaping (() -> [BaseEpisode])) {
+        let tapMode = allowsArchiveMode ? CarPlayEpisodeTapMode() : nil
+        let listTemplate = CarPlayListData.template(title: title, emptyTitle: emptyTitle, tapMode: tapMode) { [weak self] in
             guard let self else { return nil }
 
             let episodes = episodeLoader()
-            let episodeItems = self.convertToListItems(episodes: episodes, showArtwork: showArtwork, playlist: playlist)
+            let episodeItems = self.convertToListItems(episodes: episodes, showArtwork: showArtwork, playlist: playlist, tapMode: tapMode)
             return [CPListSection(items: episodeItems)]
         }
 
