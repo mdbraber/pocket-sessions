@@ -142,6 +142,14 @@ class CarPlaySceneDelegate: CustomObserver, CPTemplateApplicationSceneDelegate, 
     }
 
     private func updateNowPlayingButtons(template: CPNowPlayingTemplate) {
+        // Fork: timed, as the list rebuilds are — this runs on every playback change.
+        let started = Date()
+        defer {
+            let elapsed = Date().timeIntervalSince(started)
+            if elapsed > 0.1 {
+                FileLog.shared.addMessage("CarPlay: updating Now Playing buttons took \(Int(elapsed * 1000))ms")
+            }
+        }
         var buttons = [CPNowPlayingButton]()
 
         if let image = UIImage(named: "car_markasplayed") {

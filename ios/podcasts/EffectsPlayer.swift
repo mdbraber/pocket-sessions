@@ -47,6 +47,28 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
     @MainActor
     private lazy var episodeArtwork = EpisodeArtwork()
 
+    /// Fork: diagnostic only — see `observeConfigurationChanges(of:)`.
+    private var configurationChangeObserver: NSObjectProtocol?
+
+    deinit {
+        if let configurationChangeObserver {
+            NotificationCenter.default.removeObserver(configurationChangeObserver)
+        }
+    }
+
+    /// Fork: AVAudioEngine stops itself when the output hardware's format changes (a route such as
+    /// CarPlay renegotiating), and the player node can keep reporting it's playing — audio stalls while
+    /// the app still thinks it's playing, so the next play press pauses. Logged so a stall in the
+    /// field can be tied to this (or ruled out) before recovering from it.
+    private func observeConfigurationChanges(of engine: AVAudioEngine) {
+        if let configurationChangeObserver {
+            NotificationCenter.default.removeObserver(configurationChangeObserver)
+        }
+        configurationChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self, weak engine] _ in
+            FileLog.shared.addMessage("EffectsPlayer: audio engine configuration changed. Engine running: \(engine?.isRunning ?? false), should be playing: \(self?.shouldKeepPlaying.value ?? false)")
+        }
+    }
+
     // MARK: - PlaybackProtocol Impl
 
     func loadEpisode(_ episode: BaseEpisode) {
@@ -84,6 +106,9 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
 
             strongSelf.engine = AVAudioEngine()
             strongSelf.player = AVAudioPlayerNode()
+            if let engine = strongSelf.engine {
+                strongSelf.observeConfigurationChanges(of: engine)
+            }
             strongSelf.engine?.attach(strongSelf.player!)
 
             strongSelf.effects = PlaybackManager.shared.effects

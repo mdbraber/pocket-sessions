@@ -17,6 +17,9 @@ import PocketCastsServer
 ///   - `up-next:<n>`: fill Up Next with the newest episodes of followed podcasts, so it has `n` episodes after the current one.
 ///   - `clear-up-next`: empty Up Next, including the current episode.
 ///   - `subscribe:<podcast uuid>`: follow a podcast.
+///   - `play`: start playing the current episode, as pressing play does (on the phone or in CarPlay).
+///   - `pause`: pause playback, as pressing pause does.
+///   - `wait:<seconds>`: wait before the next fixture, e.g. `play,wait:20,pause,wait:2,play`.
 ///   - `sign-out`: sign out and delete local data.
 ///   - `network:<fault>`: `offline`, `server-error` or `slow[:<seconds>]` (see `QANetworkFault`), or `off`. The fault
 ///     lasts across plain launches until a launch that sets `PC_QA_EMAIL` or `PC_QA_FIXTURES` without naming it again.
@@ -188,6 +191,15 @@ enum QALaunchHooks {
             }
             try requireManagedAccount("subscribe")
             try await subscribe(podcastUuid: uuid)
+        case "play":
+            await MainActor.run { PlaybackManager.shared.play() }
+        case "pause":
+            await MainActor.run { PlaybackManager.shared.pause() }
+        case "wait":
+            guard let seconds = argument.flatMap(Double.init), seconds > 0 else {
+                throw Failure("wait needs a number of seconds, e.g. wait:5")
+            }
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         case "sign-out":
             try requireManagedAccount("sign-out")
             let wasManaged = UserDefaults.standard.string(forKey: managedEmailKey) != nil

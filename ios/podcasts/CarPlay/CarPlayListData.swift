@@ -1,5 +1,6 @@
 import CarPlay
 import Foundation
+import PocketCastsUtils
 
 final class CarPlayListData {
     typealias SectionDataSource = () -> [CPListSection]?
@@ -28,8 +29,14 @@ final class CarPlayListData {
         }
 
         // If the data returned is missing, don't update
+        // Fork: timed — these rebuilds run on the main thread, so a slow one makes all of CarPlay lag.
+        let started = Date()
         guard let data = dataSource() else { return }
         template.updateSections(data)
+        let elapsed = Date().timeIntervalSince(started)
+        if elapsed > 0.1 {
+            FileLog.shared.addMessage("CarPlay: rebuilding \(template.title ?? "list") took \(Int(elapsed * 1000))ms")
+        }
     }
 
     /// Creates a new `CPListTemplate` with a data source attached to it
