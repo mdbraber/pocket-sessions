@@ -2979,6 +2979,18 @@ class PlaybackManager: ServerPlaybackDelegate {
                 return
             }
 
+            // Fork: a streamed episode usually finishes downloading a few seconds after it starts.
+            // Swapping to the downloaded file then (for Trim Silence) tears the player down mid-play:
+            // audio stops, play/pause flips, and the new player has been seen to stall — so a play
+            // press pauses it. The streaming player plays the cached file to the end just fine, so
+            // keep it; once the episode is marked downloaded, `play()` switches players on the next
+            // resume (`playerSwitchRequired`), where the gap goes unnoticed.
+            if currentlyPlaying, player is DefaultPlayer, !refreshedEpisode.videoPodcast(), !EpisodeManager.hasHLSStream(refreshedEpisode) {
+                FileLog.shared.addMessage("Playback Manager: \(uuid) downloaded while playing, switching to the downloaded file on the next resume")
+                queue.nowPlayingEpisodeChanged()
+                return
+            }
+
             load(episode: refreshedEpisode, autoPlay: currentlyPlaying, overrideUpNext: false, saveCurrentEpisode: false)
             if refreshedEpisode.videoPodcast() {
                 NotificationCenter.postOnMainThread(notification: Constants.Notifications.videoPlaybackEngineSwitched)
