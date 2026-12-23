@@ -133,6 +133,8 @@ class PlaybackManager: ServerPlaybackDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(updateExtraActions), name: Constants.Notifications.extraMediaSessionActionsChanged, object: nil)
         // Fork: keep the session framing consistent however the session pointer changes.
         NotificationCenter.default.addObserver(self, selector: #selector(sessionPointerMayHaveChanged), name: Constants.Notifications.playbackSessionChanged, object: nil)
+        // Fork: "After this" belongs to one episode — playing anything else turns it off.
+        NotificationCenter.default.addObserver(self, selector: #selector(dropStaleQueueSwitch), name: Constants.Notifications.playbackTrackChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshRemoteCommands), name: Constants.Notifications.remoteCommandSettingsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateNowPlayingInfo), name: Constants.Notifications.userEpisodeUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateAllNowPlayingData), name: .episodeEmbeddedArtworkLoaded, object: nil)
@@ -1016,7 +1018,7 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// With `autoPlay: false` the session still becomes active and its first episode is
     /// primed as Now Playing, but audio doesn't start (whatever was playing stops, unless it is
     /// that same episode — then it's simply kept).
-    func startPlaybackSession(_ session: PlaybackSession, startingAt: BaseEpisode? = nil, autoPlay: Bool = true) {
+    func startPlaybackSession(_ session: PlaybackSession, startingAt: BaseEpisode? = nil, autoPlay: Bool = true, keepInterruptedRow: Bool? = nil) {
         // Pull pending auto-add offers into the store ONCE, at start — not on every advance.
         // (Sessions are an iOS-only fork feature; the watch shares this file.)
         #if !os(watchOS)
@@ -1029,7 +1031,7 @@ class PlaybackManager: ServerPlaybackDelegate {
         guard let first = startingAt ?? session.nextEpisode(after: nil) else { return }
 
         FileLog.shared.addMessage("Starting playback session from \(session.type.rawValue) \(session.uuid)")
-        loadSessionEpisode(first, session: session, autoPlay: autoPlay)
+        loadSessionEpisode(first, session: session, autoPlay: autoPlay, keepInterruptedRow: keepInterruptedRow)
 
         // Announce the session only after its first episode is loaded — announcing first
         // makes the UI briefly resolve "current episode" as the queue's top episode.
@@ -1198,6 +1200,122 @@ class PlaybackManager: ServerPlaybackDelegate {
         loadSessionEpisode(next, session: session, autoPlay: autoPlay, keepInterruptedRow: false)
         numberOfEpisodesToSleepAfter -= 1
         return true
+    }
+
+    // MARK: - Switch queue after this episode (fork)
+
+    /// What "After this episode" switches to: Up Next, or a session (by its store playlist uuid —
+    /// the loaded session resumes where it was, any other one starts).
+    enum QueueSwitchTarget: Equatable {
+        case upNext
+        case session(storeUuid: String)
+
+        fileprivate var stored: String {
+            switch self {
+            case .upNext: return "upNext"
+            case .session(let uuid): return "session:" + uuid
+            }
+        }
+
+        fileprivate init?(stored: String) {
+            if stored == "upNext" {
+                self = .upNext
+            } else if stored.hasPrefix("session:") {
+                self = .session(storeUuid: String(stored.dropFirst("session:".count)))
+            } else {
+                return nil
+            }
+        }
+    }
+
+    private static let queueSwitchEpisodeKey = "SJQueueSwitchAfterEpisodeUuid"
+    private static let queueSwitchTargetKey = "SJQueueSwitchAfterEpisodeTarget"
+
+    /// Local only: it acts on this device's playback, and belongs to one episode.
+    private var storedQueueSwitch: (episodeUuid: String, target: QueueSwitchTarget)? {
+        get {
+            guard let uuid = UserDefaults.standard.string(forKey: Self.queueSwitchEpisodeKey),
+                  let raw = UserDefaults.standard.string(forKey: Self.queueSwitchTargetKey),
+                  let target = QueueSwitchTarget(stored: raw) else { return nil }
+            return (uuid, target)
+        }
+        set {
+            UserDefaults.standard.set(newValue?.episodeUuid, forKey: Self.queueSwitchEpisodeKey)
+            UserDefaults.standard.set(newValue?.target.stored, forKey: Self.queueSwitchTargetKey)
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.queueSwitchAfterEpisodeChanged)
+        }
+    }
+
+    /// Where playback goes when the current episode finishes; nil = carry on in the current queue
+    /// as usual. Setting it applies to the current episode only.
+    var queueSwitchAfterCurrentEpisode: QueueSwitchTarget? {
+        get {
+            guard let stored = storedQueueSwitch, stored.episodeUuid == currentEpisode?.uuid else { return nil }
+            return stored.target
+        }
+        set {
+            guard let target = newValue, let uuid = currentEpisode?.uuid else {
+                if storedQueueSwitch != nil { storedQueueSwitch = nil }
+                return
+            }
+            FileLog.shared.addMessage("After this episode: switch to \(target.stored) once \(uuid) finishes")
+            storedQueueSwitch = (uuid, target)
+        }
+    }
+
+    @objc private func dropStaleQueueSwitch() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let stored = self.storedQueueSwitch, stored.episodeUuid != self.currentEpisode?.uuid else { return }
+            FileLog.shared.addMessage("After this episode: another episode is playing — turned off")
+            self.storedQueueSwitch = nil
+        }
+    }
+
+    /// Runs when an episode finishes: if "After this episode" was set for it, playback continues
+    /// there. Leaving a session for Up Next keeps it loaded (parked) so it can be switched back to;
+    /// the loaded session resumes at its resume point; any other session starts. Returns false
+    /// (normal handling continues) when nothing was set, or the target has nothing left to play.
+    private func performQueueSwitchIfArmed(autoPlay: Bool) -> Bool {
+        guard let stored = storedQueueSwitch, stored.episodeUuid == currentEpisode?.uuid else { return false }
+        storedQueueSwitch = nil
+
+        switch stored.target {
+        case .upNext:
+            guard isPlayingSessionEpisode, queue.upNextCount() > 0 else { return false }
+            FileLog.shared.addMessage("After this episode: switching from the session to Up Next")
+            Settings.playbackSessionPaused = true
+            clearSessionFraming()
+            playNextEpisode(autoPlay: autoPlay)
+            return true
+
+        case .session(let storeUuid):
+            if storeUuid == Settings.playbackSession?.uuid {
+                // The loaded session: resume it (already playing from it → nothing to switch).
+                guard Settings.playbackSessionPaused, resumePausedSessionReplacingCurrent(autoPlay: autoPlay) else {
+                    FileLog.shared.addMessage("After this episode: the loaded session has nothing to resume")
+                    return false
+                }
+                FileLog.shared.addMessage("After this episode: switched to the loaded session")
+                numberOfEpisodesToSleepAfter -= 1
+                return true
+            }
+            #if !os(watchOS)
+            if let session = SessionStore.shared.session(forStore: storeUuid) {
+                // A play-status feeder mirrors lazily — sync it first (as SessionManager.play does).
+                SessionManager.shared.reconcileOnView(session: session)
+            }
+            #endif
+            let playback = PlaybackSession(type: .playlist, uuid: storeUuid)
+            guard playback.nextEpisode(after: nil) != nil else {
+                FileLog.shared.addMessage("After this episode: session \(storeUuid) has nothing left — carrying on")
+                return false
+            }
+            FileLog.shared.addMessage("After this episode: starting session \(storeUuid)")
+            // The finished episode leaves Up Next, as on any natural advance.
+            startPlaybackSession(playback, autoPlay: autoPlay, keepInterruptedRow: false)
+            numberOfEpisodesToSleepAfter -= 1
+            return true
+        }
     }
 
     private func playNextEpisode(autoPlay: Bool) {
@@ -1944,6 +2062,9 @@ class PlaybackManager: ServerPlaybackDelegate {
                 EpisodeManager.cleanupUnusedBuffers(episode: episode)
             }
         }
+
+        // Fork: "After this: <other queue>" was on for the episode that just finished.
+        if performQueueSwitchIfArmed(autoPlay: numberOfEpisodesToSleepAfter != 1) { return }
 
         // a playback session advances from its own list before the queue is consulted
         if advanceSessionIfNeeded(autoPlay: !(numberOfEpisodesToSleepAfter == 1)) { return }

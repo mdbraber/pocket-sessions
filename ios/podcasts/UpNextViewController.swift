@@ -329,6 +329,11 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// Up Next.
     var sessionListHasCurrent = false
 
+    /// Fork: where the table last DREW the "After this episode" row in the session list (set from
+    /// numberOfRows). An in-place repaint compares it with where the row belongs now, so the row
+    /// follows the playing card without a full reload.
+    var renderedSessionQueueSwitchRow: Int?
+
     /// Fork: whether the pinned Up Next row is in the list at all (see `Settings.hideEmptyUpNext`).
     var sessionListHasUpNext = true
 
@@ -336,7 +341,26 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// (row 1) rows — so table row 2 (or row 1 when there are no sessions). The pool follows.
     /// Fork: the search + ⋯ header sits directly UNDER the pinned Up Next and Current Session rows.
     /// Up Next can be hidden, so the pinned block is 0, 1 or 2 rows deep.
-    var sessionSearchTableRow: Int { (sessionListHasUpNext ? 1 : 0) + (sessionListHasCurrent ? 1 : 0) }
+    var sessionSearchTableRow: Int { sessionListPinnedCount + (sessionListQueueSwitchRow != nil ? 1 : 0) }
+
+    /// The pinned Up Next / Current Session rows above the search row (0, 1 or 2).
+    private var sessionListPinnedCount: Int { (sessionListHasUpNext ? 1 : 0) + (sessionListHasCurrent ? 1 : 0) }
+
+    /// Fork: the "After this episode" row sits directly under the pinned card that owns playback (Up
+    /// Next, or the current session) — table row = that card's list index + 1. Pinned rows come
+    /// first, so their table row and list index are the same.
+    var sessionListQueueSwitchRow: Int? {
+        guard showingSessionList, !sessionListReorderMode, !isMultiSelectEnabled,
+              PlaybackManager.shared.currentEpisode != nil,
+              let owner = sessionListRows.firstIndex(where: { $0.ownsCard }),
+              owner < sessionListPinnedCount else { return nil }
+        return owner + 1
+    }
+
+    func isSessionQueueSwitchRow(_ indexPath: IndexPath) -> Bool {
+        guard let row = sessionListQueueSwitchRow else { return false }
+        return tableData[safe: indexPath.section] == .sessionSection && indexPath.row == row
+    }
 
     /// The pool's size BEFORE the search filter — so the search bar stays put when a query filters
     /// every pool row out.
@@ -363,11 +387,22 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         showSessionSearchRow && tableData[safe: indexPath.section] == .sessionSection && indexPath.row == sessionSearchTableRow
     }
 
-    /// Maps a session-section TABLE row to its index in `sessionListRows`, or nil for the search row.
+    /// Maps a session-section TABLE row to its index in `sessionListRows`, or nil for the search
+    /// row and the "After this episode" row.
     func sessionListIndex(forTableRow row: Int) -> Int? {
+        if let switchRow = sessionListQueueSwitchRow {
+            if row == switchRow { return nil }
+            if row > switchRow { return sessionListIndex(skippingSwitchRow: row - 1) }
+        }
+        return sessionListIndex(skippingSwitchRow: row)
+    }
+
+    /// The same mapping with the "After this episode" row already taken out.
+    private func sessionListIndex(skippingSwitchRow row: Int) -> Int? {
         guard showSessionSearchRow else { return row }
-        if row == sessionSearchTableRow { return nil }
-        return row > sessionSearchTableRow ? row - 1 : row
+        let searchRow = sessionListPinnedCount
+        if row == searchRow { return nil }
+        return row > searchRow ? row - 1 : row
     }
 
     /// The search bar — same component + dimensions as the podcast/playlist page.
@@ -813,11 +848,16 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// what lets the diff below be a simple set difference.
     private func sessionSectionRowIdentities() -> [String] {
         let listCount = max(sessionListRows.count, 1)
-        let total = listCount + (showSessionSearchRow ? 1 : 0) + (sessionSearchHasNoResults ? 1 : 0)
+        let switchRow = sessionListQueueSwitchRow
+        let total = listCount + (showSessionSearchRow ? 1 : 0) + (sessionSearchHasNoResults ? 1 : 0) + (switchRow != nil ? 1 : 0)
         var identities = [String]()
         identities.reserveCapacity(total)
         var placeholder = 0
         for row in 0 ..< total {
+            if row == switchRow {
+                identities.append("queueSwitch")
+                continue
+            }
             if showSessionSearchRow, row == sessionSearchTableRow {
                 identities.append("search")
                 continue
@@ -1257,6 +1297,33 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
             updateNavBarButtons()
             upNextTable.reloadData()
             return
+        }
+
+        // Fork: the "After this episode" row follows the card that's playing — move it (or add/drop
+        // it) with a batch update, and repaint it in place otherwise. If the counts don't add up,
+        // a full reload is the safe fallback (a mismatched batch update crashes UIKit).
+        if let section = tableData.firstIndex(of: .sessionSection) {
+            let drawn = renderedSessionQueueSwitchRow
+            let wanted = sessionListQueueSwitchRow
+            if drawn != wanted {
+                let expected = upNextTable.numberOfRows(inSection: section) - (drawn != nil ? 1 : 0) + (wanted != nil ? 1 : 0)
+                guard expected == tableView(upNextTable, numberOfRowsInSection: section) else {
+                    upNextTable.reloadData()
+                    updateStickyChrome()
+                    updateNavBarButtons()
+                    return
+                }
+                UIView.performWithoutAnimation {
+                    upNextTable.performBatchUpdates {
+                        if let drawn { upNextTable.deleteRows(at: [IndexPath(row: drawn, section: section)], with: .none) }
+                        if let wanted { upNextTable.insertRows(at: [IndexPath(row: wanted, section: section)], with: .none) }
+                    }
+                }
+            } else if let wanted {
+                UIView.performWithoutAnimation {
+                    upNextTable.reloadRows(at: [IndexPath(row: wanted, section: section)], with: .none)
+                }
+            }
         }
 
         for case let cell as SessionListCell in upNextTable.visibleCells {
@@ -1888,6 +1955,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     private func setupSessionButtonsIfNecessary() {
         guard sessionSortButton.allTargets.isEmpty else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(sessionStateDidChange), name: Constants.Notifications.playbackSessionChanged, object: nil)
+        observeQueueSwitch()
         sessionSortButton.addTarget(self, action: #selector(sessionSortTapped), for: .touchUpInside)
         sessionListSortButton.addTarget(self, action: #selector(sessionListSortTapped), for: .touchUpInside)
         sessionListMoreButton.addTarget(self, action: #selector(sessionListMoreTapped), for: .touchUpInside)

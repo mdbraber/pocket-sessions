@@ -13,6 +13,8 @@ struct Constants {
         static let upNextQueueChanged = NSNotification.Name(rawValue: "SJUpNextChanged")
         static let upNextShuffleToggle = NSNotification.Name(rawValue: "SJUpNextShuffleToggle")
         static let playbackSessionChanged = NSNotification.Name(rawValue: "SJPlaybackSessionChanged")
+        /// Fork: "After this: <other queue>" was turned on or off (or used up).
+        static let queueSwitchAfterEpisodeChanged = NSNotification.Name(rawValue: "SJQueueSwitchAfterEpisodeChanged")
         static let playbackStarted = NSNotification.Name(rawValue: "SJPlaybackStart")
         static let playbackStarting = NSNotification.Name(rawValue: "SJPlaybackStarting")
         static let playbackPaused = NSNotification.Name(rawValue: "SJPlaybackPaused")

@@ -180,14 +180,30 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         topBlockHasCard ? (topBlockHasTabs ? 1 : 0) : nil
     }
 
+    /// Fork: the "After this episode" row sits right under the card — only when the card IS the
+    /// playing episode of the world on screen.
+    var topBlockHasQueueSwitch: Bool {
+        guard topBlockHasCard, !isMultiSelectEnabled else { return false }
+        return displayedWorld == .session ? browsedSessionOwnsCard : queueOwnsCard
+    }
+
+    var topBlockQueueSwitchRow: Int? {
+        guard topBlockHasQueueSwitch else { return nil }
+        return (topBlockHasTabs ? 1 : 0) + 1
+    }
+
+    func isTopBlockQueueSwitchRow(_ indexPath: IndexPath) -> Bool {
+        tableData[indexPath.section] == .nowPlayingSection && topBlockQueueSwitchRow != nil && indexPath.row == topBlockQueueSwitchRow
+    }
+
     var topBlockLineupSearchRow: Int? {
         guard topBlockHasLineupSearch else { return nil }
-        return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0)
+        return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0) + (topBlockHasQueueSwitch ? 1 : 0)
     }
 
     var topBlockControlsRow: Int? {
         guard topBlockHasControls else { return nil }
-        return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0) + (topBlockHasLineupSearch ? 1 : 0)
+        return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0) + (topBlockHasQueueSwitch ? 1 : 0) + (topBlockHasLineupSearch ? 1 : 0)
     }
 
     func isTopBlockTabsRow(_ indexPath: IndexPath) -> Bool {
@@ -206,12 +222,15 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         let section = tableData[section]
         switch section {
         case .nowPlayingSection:
-            return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0) + (topBlockHasLineupSearch ? 1 : 0) + (topBlockHasControls ? 1 : 0)
+            return (topBlockHasTabs ? 1 : 0) + (topBlockHasCard ? 1 : 0) + (topBlockHasQueueSwitch ? 1 : 0) + (topBlockHasLineupSearch ? 1 : 0) + (topBlockHasControls ? 1 : 0)
         case .sessionSection:
             if showingSessionList {
                 // Fork: a search that matched nothing still gets a row — "No sessions found" (see
                 // `sessionSearchHasNoResults`) rather than a list that silently empties out.
+                let switchRow = sessionListQueueSwitchRow
+                renderedSessionQueueSwitchRow = switchRow
                 return max(sessionListRows.count, 1) + (showSessionSearchRow ? 1 : 0) + (sessionSearchHasNoResults ? 1 : 0)
+                    + (switchRow != nil ? 1 : 0)
             }
             if browsedPlaybackSession == nil { return 1 } // empty state cell
             // The Episodes tab: its (searched) browse list, or one row saying why it's empty.
@@ -300,6 +319,9 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             if isTopBlockTabsRow(indexPath) {
                 return lineupTabsCell
             }
+            if isTopBlockQueueSwitchRow(indexPath) {
+                return queueSwitchCell()
+            }
             if !isTopBlockCardRow(indexPath) {
                 // The counts/controls line as a scrolling row.
                 let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
@@ -341,6 +363,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
 
         if section == .sessionSection {
             if showingSessionList {
+                // Fork: "After this episode", right under the card that's playing.
+                if isSessionQueueSwitchRow(indexPath) { return queueSwitchCell() }
                 // The search + ⋯ header rides at table row 1, between Up Next and the current session.
                 if isSessionSearchRow(indexPath) { return sessionSearchCell }
                 guard let listIndex = sessionListIndex(forTableRow: indexPath.row),
@@ -999,6 +1023,10 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
             if isTopBlockLineupSearchRow(indexPath) {
                 return 54
             }
+            // The "After this" button: 4 above + the button (8 + subheadline line + 8) + 10 below.
+            if isTopBlockQueueSwitchRow(indexPath) {
+                return queueSwitchRowHeight
+            }
             // The tab strip: 8 above + the pill (8 + subheadline line + 8) + 4 below.
             if isTopBlockTabsRow(indexPath) {
                 return UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 20) + 28
@@ -1016,6 +1044,7 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         }
         if section == .sessionSection {
             if showingSessionList {
+                if isSessionQueueSwitchRow(indexPath) { return queueSwitchRowHeight }
                 if isSessionSearchRow(indexPath) { return UpNextViewController.sessionSearchRowHeight }
                 return sessionListIndex(forTableRow: indexPath.row).flatMap { sessionListRows[safe: $0] } == nil ? UpNextViewController.emptyStateRowHeight : UITableView.automaticDimension
             }
@@ -1492,5 +1521,141 @@ class SessionInboxNoticeCell: ThemeableCell {
         let accent = AppTheme.colorForStyle(.primaryInteractive01, themeOverride: themeOverride)
         noticeLabel.textColor = accent
         chevron.tintColor = accent
+    }
+}
+
+// MARK: - Switch queue after this episode (fork)
+
+/// Fork: the "After this episode" row under the now-playing card: a grey label, and the chosen
+/// queue as coloured text (blue Up Next, green a session) that opens a dropdown — carry on as
+/// usual, Up Next, or any session. The choice is for this episode only: it turns itself off once
+/// used, or when anything else starts playing (see PlaybackManager.performQueueSwitchIfArmed).
+extension UpNextViewController {
+    private struct QueueSwitchOption {
+        let title: String
+        let target: PlaybackManager.QueueSwitchTarget?
+        let isSession: Bool
+    }
+
+    /// The queue the current episode plays from: the playing session's store uuid, nil for Up Next.
+    private var playingSessionStoreUuid: String? {
+        PlaybackManager.shared.isPlayingSessionEpisode ? Settings.playbackSession?.uuid : nil
+    }
+
+    private func sessionName(storeUuid: String) -> String {
+        if let session = Settings.playbackSession, session.uuid == storeUuid, session.type == .podcast {
+            return DataManager.shared.findPodcast(uuid: storeUuid, includeUnsubscribed: true)?.title ?? L10n.playbackSessionTabSession
+        }
+        return DataManager.shared.findPlaylist(uuid: storeUuid)?.playlistName ?? L10n.playbackSessionTabSession
+    }
+
+    /// "Continue <current queue>" first, then Up Next (from a session, when it has episodes), then
+    /// every other session with something left — in the chooser's own order.
+    private func queueSwitchOptions() -> [QueueSwitchOption] {
+        let playingStore = playingSessionStoreUuid
+        let currentName = playingStore.map(sessionName(storeUuid:)) ?? L10n.upNext
+        var options = [QueueSwitchOption(title: L10n.queueSwitchContinue(currentName), target: nil, isSession: playingStore != nil)]
+
+        if playingStore != nil, PlaybackManager.shared.queue.upNextCount() > 0 {
+            options.append(QueueSwitchOption(title: L10n.upNext, target: .upNext, isSession: false))
+        }
+
+        for row in SessionListRows.current(sort: .recentlyPlayed, filters: .unfiltered) {
+            guard let store = row.storeUuid, store != playingStore, !row.isUpNext, !row.isGroupHeading,
+                  row.episodeCount > 0 else { continue }
+            options.append(QueueSwitchOption(title: row.name, target: .session(storeUuid: store), isSession: true))
+        }
+        return options
+    }
+
+    var queueSwitchRowHeight: CGFloat {
+        UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 20) + 14
+    }
+
+    func queueSwitchCell() -> UITableViewCell {
+        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        cell.selectionStyle = .none
+        cell.backgroundColor = .clear
+        cell.contentView.backgroundColor = .clear
+
+        let label = UILabel()
+        label.text = L10n.queueSwitchAfterEpisodeLabel
+        label.font = UIFont.font(with: .subheadline)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = AppTheme.colorForStyle(.primaryText02, themeOverride: themeOverride)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        // The current choice, as coloured text.
+        let chosen = PlaybackManager.shared.queueSwitchAfterCurrentEpisode
+        let title: String
+        let isSession: Bool
+        switch chosen {
+        case .upNext:
+            title = L10n.upNext
+            isSession = false
+        case .session(let store):
+            title = sessionName(storeUuid: store)
+            isSession = true
+        case nil:
+            let playingStore = playingSessionStoreUuid
+            title = L10n.queueSwitchContinue(playingStore.map(sessionName(storeUuid:)) ?? L10n.upNext)
+            isSession = playingStore != nil
+        }
+        let accent = isSession ? ThemeColor.support02(for: themeOverride) : ThemeColor.support01(for: themeOverride)
+
+        var config = UIButton.Configuration.plain()
+        config.title = title
+        config.image = UIImage(systemName: "chevron.down")
+        config.imagePlacement = .trailing
+        config.imagePadding = 4
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .caption2, scale: .medium)
+        config.baseForegroundColor = accent
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 0)
+        config.titleLineBreakMode = .byTruncatingTail
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = UIFont.font(with: .subheadline, weight: .semibold)
+            return attributes
+        }
+
+        let button = UIButton(configuration: config)
+        button.accessibilityLabel = L10n.queueSwitchAfterEpisodeLabel
+        button.accessibilityValue = title
+        button.accessibilityHint = L10n.queueSwitchAfterEpisodeHint
+        button.showsMenuAsPrimaryAction = true
+        // Built on open, so the session list and counts are current.
+        button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] completion in
+            guard let self else { return completion([]) }
+            let actions = self.queueSwitchOptions().map { option in
+                UIAction(title: option.title, state: option.target == chosen ? .on : .off) { _ in
+                    PlaybackManager.shared.queueSwitchAfterCurrentEpisode = option.target
+                }
+            }
+            completion(actions)
+        }])
+
+        let stack = UIStackView(arrangedSubviews: [label, UIView(), button])
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        cell.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            // Tucked up under the card: the row sits close to the episode it's about.
+            stack.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: -4),
+            stack.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16)
+        ])
+        return cell
+    }
+
+    /// Repaint when the choice changes or is used up.
+    func observeQueueSwitch() {
+        NotificationCenter.default.addObserver(self, selector: #selector(queueSwitchDidChange), name: Constants.Notifications.queueSwitchAfterEpisodeChanged, object: nil)
+    }
+
+    @objc private func queueSwitchDidChange() {
+        setNeedsReload()
     }
 }

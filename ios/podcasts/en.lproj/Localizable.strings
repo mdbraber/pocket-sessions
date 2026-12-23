@@ -7494,3 +7494,12 @@
 
 /* Message shown when a network the user tapped fails to load */
 "network_fail_to_load" = "This network couldn't be loaded";
+
+/* Up Next: label of the row under the now-playing episode that picks where playback goes once this episode finishes. */
+"queue_switch_after_episode_label" = "After this episode";
+
+/* Up Next: the default choice in the 'After this episode' dropdown — keep playing the current queue as usual. %1$@ is the queue's name (Up Next, or a session name). */
+"queue_switch_continue" = "Continue %1$@";
+
+/* Accessibility hint for the 'After this episode' dropdown in Up Next. */
+"queue_switch_after_episode_hint" = "Chooses which queue plays when the current episode finishes";
