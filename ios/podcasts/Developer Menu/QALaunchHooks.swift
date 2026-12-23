@@ -19,6 +19,7 @@ import PocketCastsServer
 ///   - `subscribe:<podcast uuid>`: follow a podcast.
 ///   - `play`: start playing the current episode, as pressing play does (on the phone or in CarPlay).
 ///   - `pause`: pause playback, as pressing pause does.
+///   - `stall-player`: stop the audio engine under the playing Trim Silence player, to check it recovers.
 ///   - `wait:<seconds>`: wait before the next fixture, e.g. `play,wait:20,pause,wait:2,play`.
 ///   - `sign-out`: sign out and delete local data.
 ///   - `network:<fault>`: `offline`, `server-error` or `slow[:<seconds>]` (see `QANetworkFault`), or `off`. The fault
@@ -193,6 +194,10 @@ enum QALaunchHooks {
             try await subscribe(podcastUuid: uuid)
         case "play":
             await MainActor.run { PlaybackManager.shared.play() }
+        case "stall-player":
+            guard await MainActor.run(body: { PlaybackManager.shared.qaStallEffectsPlayer() }) else {
+                throw Failure("stall-player needs the EffectsPlayer (a downloaded episode with Trim Silence on)")
+            }
         case "pause":
             await MainActor.run { PlaybackManager.shared.pause() }
         case "wait":

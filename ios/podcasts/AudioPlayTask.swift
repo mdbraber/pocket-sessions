@@ -16,6 +16,8 @@ class AudioPlayTask {
     private var lastFramePlayed: AVAudioFramePosition?
     private var framesScheduled = 0 as Int32
     private var lastTimeFrameScheduled = 0 as TimeInterval
+    /// Fork: when a buffer was last handed to the player node, or finished rendering.
+    private var lastRenderActivity = Date()
 
     private let queueingSemaphone = DispatchSemaphore(value: 0)
 
@@ -57,6 +59,14 @@ class AudioPlayTask {
         }
     }
 
+    /// Fork: true when buffers are waiting on the player node but none has been scheduled or has
+    /// finished for `seconds` — a buffer is ~25ms of audio, so the engine isn't rendering.
+    func isRenderStalled(for seconds: TimeInterval) -> Bool {
+        updateQueue.sync {
+            framesScheduled > 0 && Date().timeIntervalSince(lastRenderActivity) > seconds
+        }
+    }
+
     private func scheduleNextBuffer() {
         while !cancelled.value, bufferManager.bufferLength == 0 {
             // if the read thread has gotten to the end of the file and we haven't scheduled anything in the last second, playback is done
@@ -92,6 +102,7 @@ class AudioPlayTask {
             updateQueue.sync {
                 framesScheduled += 1
                 lastFramePlayed = nextBuffer.framePosition
+                lastRenderActivity = Date()
 
                 // if we haven't scheduled enough frames yet signal an extra time each time through this loop until we have
                 if framesScheduled < AudioPlayTask.minFramesToSchedule {
@@ -102,7 +113,10 @@ class AudioPlayTask {
             lastTimeFrameScheduled = Date().timeIntervalSince1970
             player.scheduleBuffer(nextBuffer.audioBuffer, completionHandler: { [weak self] in
                 guard let strongSelf = self else { return }
-                strongSelf.updateQueue.sync { strongSelf.framesScheduled -= 1 }
+                strongSelf.updateQueue.sync {
+                    strongSelf.framesScheduled -= 1
+                    strongSelf.lastRenderActivity = Date()
+                }
                 strongSelf.queueingSemaphone.signal()
             })
         }

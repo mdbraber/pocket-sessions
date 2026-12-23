@@ -47,19 +47,29 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
     @MainActor
     private lazy var episodeArtwork = EpisodeArtwork()
 
-    /// Fork: diagnostic only — see `observeConfigurationChanges(of:)`.
+    // MARK: - Stall watchdog (fork)
+
+    /// AVAudioEngine can stop rendering while this player still counts as playing: the engine stops
+    /// itself when the output hardware's format changes (CarPlay renegotiating, say), and nothing here
+    /// hears about it unless a route change also fires. Audio goes silent, the app still shows
+    /// "playing", and the next play press pauses. The watchdog checks once a second and restarts
+    /// playback where it left off when the engine has stopped or buffers have stopped rendering.
+    private let watchdogQueue = DispatchQueue(label: "effectsplayer.watchdog.queue", qos: .utility)
+    private var watchdog: DispatchSourceTimer?
+    private var stalledChecks = 0
     private var configurationChangeObserver: NSObjectProtocol?
 
+    /// Restarts in the last minute, across player instances (a restart can build a new player). Main thread only.
+    private static var recentRecoveries = [Date]()
+    private static let maxRecoveriesPerMinute = 3
+
     deinit {
+        watchdog?.cancel()
         if let configurationChangeObserver {
             NotificationCenter.default.removeObserver(configurationChangeObserver)
         }
     }
 
-    /// Fork: AVAudioEngine stops itself when the output hardware's format changes (a route such as
-    /// CarPlay renegotiating), and the player node can keep reporting it's playing — audio stalls while
-    /// the app still thinks it's playing, so the next play press pauses. Logged so a stall in the
-    /// field can be tied to this (or ruled out) before recovering from it.
     private func observeConfigurationChanges(of engine: AVAudioEngine) {
         if let configurationChangeObserver {
             NotificationCenter.default.removeObserver(configurationChangeObserver)
@@ -68,6 +78,75 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
             FileLog.shared.addMessage("EffectsPlayer: audio engine configuration changed. Engine running: \(engine?.isRunning ?? false), should be playing: \(self?.shouldKeepPlaying.value ?? false)")
         }
     }
+
+    private func startWatchdog() {
+        watchdogQueue.async { [weak self] in
+            guard let self else { return }
+            watchdog?.cancel()
+            stalledChecks = 0
+            let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in self?.checkForStall() }
+            watchdog = timer
+            timer.resume()
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdogQueue.async { [weak self] in
+            self?.watchdog?.cancel()
+            self?.watchdog = nil
+        }
+    }
+
+    private func checkForStall() {
+        guard shouldKeepPlaying.value, !aboutToPlay.value, !seeking else {
+            stalledChecks = 0
+            return
+        }
+        // play() and endPlayback() hold this lock while they build or tear down the engine
+        guard playerLock.try() else { return }
+        let engineRunning = engine?.isRunning ?? false
+        let nodePlaying = player?.isPlaying ?? false
+        let renderStalled = audioPlayTask?.isRenderStalled(for: 3) ?? false
+        playerLock.unlock()
+
+        guard !engineRunning || !nodePlaying || renderStalled else {
+            stalledChecks = 0
+            return
+        }
+        // Two checks in a row, so a route change that is already restarting playback gets there first
+        stalledChecks += 1
+        guard stalledChecks >= 2 else { return }
+
+        watchdog?.cancel()
+        watchdog = nil
+        FileLog.shared.addMessage("EffectsPlayer: playback stalled. Engine running: \(engineRunning), node playing: \(nodePlaying), render stalled: \(renderStalled)")
+        DispatchQueue.main.async { [weak self] in self?.recoverFromStall() }
+    }
+
+    private func recoverFromStall() {
+        guard shouldKeepPlaying.value, !PlaybackManager.shared.isInterruptionInProgress else { return }
+
+        let now = Date()
+        Self.recentRecoveries.removeAll { now.timeIntervalSince($0) > 60 }
+        // Pausing rebuilds the engine from scratch on the next play, as a route change does
+        PlaybackManager.shared.pause(userInitiated: false)
+        guard Self.recentRecoveries.count < Self.maxRecoveriesPerMinute else {
+            FileLog.shared.addMessage("EffectsPlayer: stalled \(Self.recentRecoveries.count + 1) times in a minute, leaving playback paused")
+            return
+        }
+        Self.recentRecoveries.append(now)
+        FileLog.shared.addMessage("EffectsPlayer: restarting playback after a stall")
+        PlaybackManager.shared.play(userInitiated: false)
+    }
+
+    #if DEBUG
+    /// QA: stops the engine underneath a playing player, as a hardware format change does.
+    func qaStopEngine() {
+        engine?.stop()
+    }
+    #endif
 
     // MARK: - PlaybackProtocol Impl
 
@@ -228,6 +307,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
             }
 
             self?.aboutToPlay.value = false
+            self?.startWatchdog()
         }
     }
 
@@ -317,6 +397,7 @@ class EffectsPlayer: PlaybackProtocol, Hashable {
     }
 
     func endPlayback(permanent: Bool) {
+        stopWatchdog()
         playerLock.lock()
         defer { playerLock.unlock() }
 

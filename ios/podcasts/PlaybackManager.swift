@@ -2208,6 +2208,15 @@ class PlaybackManager: ServerPlaybackDelegate {
         return possiblePlayers
     }
 
+    #if DEBUG && !os(watchOS) && !os(tvOS)
+    /// QA: stops the EffectsPlayer's engine while it plays, to exercise its stall watchdog.
+    func qaStallEffectsPlayer() -> Bool {
+        guard let player = player as? EffectsPlayer else { return false }
+        player.qaStopEngine()
+        return true
+    }
+    #endif
+
     private func cleanupCurrentPlayer(permanent: Bool) {
         haveCalledPlayerLoad = false
         hasReportedSourceResolved.value = false
