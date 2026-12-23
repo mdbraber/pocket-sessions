@@ -34,7 +34,9 @@ extension CarPlaySceneDelegate {
                     elapsedTime = episode.duration
                 }
                 if duration > 0 {
-                    item.playbackConfiguration = CPPlaybackConfiguration(preferredPresentation: .audio, playbackAction: .none, elapsedTime: CMTime(seconds: elapsedTime, preferredTimescale: .audio), duration: CMTime(seconds: duration, preferredTimescale: .audio))
+                    // Fork: `.audio` makes CarPlay itself open Now Playing on selection — in Archive
+                    // mode a tap archives and must stay on the list, so it presents nothing.
+                    item.playbackConfiguration = CPPlaybackConfiguration(preferredPresentation: archiveMode ? .none : .audio, playbackAction: .none, elapsedTime: CMTime(seconds: elapsedTime, preferredTimescale: .audio), duration: CMTime(seconds: duration, preferredTimescale: .audio))
                 }
             }
 
