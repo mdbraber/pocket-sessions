@@ -8,7 +8,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +40,12 @@ type Server struct {
 	relayTriggerLast map[int64]time.Time
 	relayPollPending map[int64]bool
 
+	// Wakes long-polling GET /session/v1/changes requests (longpoll.go).
+	changes changeHub
+
+	// Relay exchanges waiting to be parsed for the replica (relay.go).
+	observe observeQueue
+
 	// Enclosure-lookup miss cache + index-rebuild rate limit (see playback.go).
 	encMiss       *negativeCache
 	encRefreshLim *refreshLimiter
@@ -62,9 +67,15 @@ type progressPoller interface {
 	// ReplayIndexed re-delivers current state for first-party feed episodes —
 	// outage recovery for hook events (see watch.ReplayIndexed).
 	ReplayIndexed(ctx context.Context, userID int64) (int, error)
-	// WithUserLock serialises fn with the user's polls (see playback.go).
+	// WithUserLock serialises fn with the commits of the user's polls (see
+	// playback.go). Only for local work: nothing under it may wait on PC for
+	// episode state.
 	WithUserLock(userID int64, fn func() error) error
-	// ObserveAppRecords classifies the app's outgoing sync records (relay.go).
+	// BeginExternalWrite brackets a write of these episodes to PC made
+	// outside the user lock, so no poll diffs them meanwhile (playback.go).
+	BeginExternalWrite(userID int64, episodeUUIDs []string) (done func())
+	// ObserveAppRecords classifies the app's outgoing sync records and
+	// merges them into the replica (relay.go).
 	ObserveAppRecords(userID int64, episodes []pc.EpisodeProgress) error
 }
 
@@ -199,16 +210,6 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, us
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, userID int64) {
-	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-	changes, err := s.store.ChangesSince(userID, since)
-	if err != nil {
-		http.Error(w, "store failed", http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, changes)
-}
-
 func (s *Server) handlePostChanges(w http.ResponseWriter, r *http.Request, userID int64) {
 	var in store.Changes
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -221,24 +222,32 @@ func (s *Server) handlePostChanges(w http.ResponseWriter, r *http.Request, userI
 		return
 	}
 	if changed {
+		s.changes.wake(userID)
 		s.fanOut(userID, cursor, r.Header.Get("X-Device-Id"))
 	}
 	writeJSON(w, map[string]int64{"cursor": cursor})
 }
 
-// handleNudge — "I just finished a PC sync." In M1 this only wakes the user's
-// OTHER devices (they may want to refresh from PC too); in M2 it will also
-// trigger a mirror pull from PC.
+// handleNudge — "I just finished a PC sync." Wakes the user's OTHER devices
+// (they may want to refresh from PC too), refreshes the mirror and has the
+// watcher poll.
 func (s *Server) handleNudge(w http.ResponseWriter, r *http.Request, userID int64) {
 	if err := s.store.BumpNudge(userID, r.Header.Get("X-Device-Id")); err != nil {
 		s.logger.Warn("nudge bump", "err", err)
 	}
-	changes, err := s.store.ChangesSince(userID, 0)
+	s.changes.wake(userID)
+	cursor, err := s.store.Cursor(userID)
 	if err != nil {
 		http.Error(w, "store failed", http.StatusInternalServerError)
 		return
 	}
-	s.fanOut(userID, changes.Cursor, r.Header.Get("X-Device-Id"))
+	s.fanOut(userID, cursor, r.Header.Get("X-Device-Id"))
+	// The app nudges right after finishing a PC sync, so this is the moment
+	// fresh playback progress exists — poll it and let the hooks run. Through
+	// the relay's debounce: when the sync itself went through the relay, a
+	// poll has just run and another is already due, and the nudge used to add
+	// a third on top.
+	s.triggerRelayPoll(userID)
 	// The app just synced with PC, so our mirror is stale — refresh it in the
 	// background (best effort; the nudge itself must stay instant).
 	go func() {
@@ -246,13 +255,6 @@ func (s *Server) handleNudge(w http.ResponseWriter, r *http.Request, userID int6
 		defer cancel()
 		if err := s.refreshMirror(ctx, userID); err != nil && !errors.Is(err, errNotLinked) {
 			s.logger.Warn("mirror refresh after nudge", "err", err)
-		}
-		// The app nudges right after finishing a PC sync, so this is the moment
-		// fresh playback progress exists — poll it and let the hooks run.
-		if s.progress != nil {
-			if err := s.progress.PollUser(ctx, userID); err != nil {
-				s.logger.Warn("progress poll after nudge", "err", err)
-			}
 		}
 	}()
 	w.WriteHeader(http.StatusNoContent)

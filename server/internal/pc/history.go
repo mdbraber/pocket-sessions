@@ -50,7 +50,7 @@ func FetchHistory(ctx context.Context, accessToken string) (History, error) {
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := &http.Client{Timeout: 45 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return History{}, err

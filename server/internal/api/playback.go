@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mdbraber/pocket-sessions-server/internal/pc"
@@ -165,30 +166,7 @@ func (s *Server) handlePlaybackReport(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
-	var result playbackResult
-	var writeErr error
-	apply := func() error {
-		baseline, err := s.store.AllEpisodeProgress(userID)
-		if err != nil {
-			return err
-		}
-		for _, episode := range episodes {
-			outcome, err := s.applyToEpisode(ctx, userID, &link, baseline, episode, in)
-			if err != nil {
-				writeErr = err
-				outcome = episodeOutcome{Episode: episode.EpisodeUUID, Reason: "write-failed"}
-			}
-			result.Episodes = append(result.Episodes, outcome)
-		}
-		return nil
-	}
-	// Serialised with the watcher's polls: a poll that fetched PC before this
-	// write must not save its older state over the baseline written here.
-	if s.progress != nil {
-		err = s.progress.WithUserLock(userID, apply)
-	} else {
-		err = apply()
-	}
+	result, writeErr, err := s.writeThrough(ctx, userID, &link, episodes, in)
 	if err != nil {
 		http.Error(w, "store failed", http.StatusInternalServerError)
 		return
@@ -212,97 +190,206 @@ func (s *Server) handlePlaybackReport(w http.ResponseWriter, r *http.Request, us
 	}
 
 	// Tell the user's devices something changed upstream so the app re-syncs.
-	if changes, cErr := s.store.ChangesSince(userID, 0); cErr == nil {
-		s.fanOut(userID, changes.Cursor, r.Header.Get("X-Device-Id"))
+	// As in the queue write: the nudge has to advance, because a device
+	// refreshes its Pocket Casts data on a push only when it does.
+	originDevice := r.Header.Get("X-Device-Id")
+	if err := s.store.BumpNudge(userID, originDevice); err != nil {
+		s.logger.Warn("nudge bump after playback write", "err", err)
+	}
+	s.changes.wake(userID)
+	if cursor, cErr := s.store.Cursor(userID); cErr == nil {
+		s.fanOut(userID, cursor, originDevice)
 	}
 	writeJSON(w, result)
 }
 
-// applyToEpisode applies one report to one episode: the echo guard, the sync
-// record write to PC, and the baseline advance. Callers hold the user lock.
-func (s *Server) applyToEpisode(ctx context.Context, userID int64, link *store.PCLink,
-	baseline map[string]store.EpisodeProgress, episode store.EpisodeEnclosure, in playbackReport) (episodeOutcome, error) {
+// writeThrough applies one report to every episode it resolved to, in three
+// steps: the echo guard against the baseline (under the user lock), the sync
+// record writes to PC (outside it — each can take as long as PC likes, and
+// the relay's observer and the watcher's commits must not queue behind
+// them), and the baseline advance (under the lock again, re-checked against
+// what the baseline has become meanwhile). The episodes are announced to the
+// watcher for the duration, so no poll diffs them against a half-done write.
+func (s *Server) writeThrough(ctx context.Context, userID int64, link *store.PCLink,
+	episodes []store.EpisodeEnclosure, in playbackReport) (result playbackResult, writeErr, err error) {
 
-	prev, known := baseline[episode.EpisodeUUID]
-	if !known {
-		// The watcher baseline only knows episodes PC returned to its polls
-		// (its seed excludes archived ones); the replica's deep sweep covers
-		// the rest. Without this, an old finished episode would read as
-		// "unknown" and a stray position report would un-complete it.
-		if st, found, err := s.store.LoadReplicaEpisode(userID, episode.EpisodeUUID); err == nil && found {
-			prev = store.EpisodeProgress{
-				EpisodeUUID: st.EpisodeUUID, PodcastUUID: st.PodcastUUID,
-				PlayedUpTo: st.PlayedUpTo, PlayingStatus: st.PlayingStatus,
-				Duration: st.Duration, Archived: st.Archived,
-			}
-			known = true
+	locked := func(fn func() error) error {
+		if s.progress == nil {
+			return fn()
 		}
+		return s.progress.WithUserLock(userID, fn)
 	}
-	ok, reason, completed := applyPlayback(prev, known, in)
-	if !ok {
-		return episodeOutcome{Episode: episode.EpisodeUUID, Reason: reason}, nil
+	uuids := make([]string, 0, len(episodes))
+	for _, episode := range episodes {
+		uuids = append(uuids, episode.EpisodeUUID)
 	}
-
-	status := int64(pc.StatusInProgress)
-	if completed {
-		status = pc.StatusCompleted
-	}
-	next := pc.EpisodeProgress{
-		EpisodeUUID:   episode.EpisodeUUID,
-		PodcastUUID:   episode.PodcastUUID,
-		PlayedUpTo:    in.PositionSeconds,
-		PlayingStatus: status,
-		Duration:      firstPositive(in.DurationSeconds, prev.Duration),
+	if s.progress != nil {
+		defer s.progress.BeginExternalWrite(userID, uuids)()
 	}
 
+	// 1. Decide, against the baseline.
+	type write struct {
+		index int // into result.Episodes
+		next  pc.EpisodeProgress
+	}
+	var writes []write
+	err = locked(func() error {
+		baseline, err := s.store.EpisodeProgressFor(userID, uuids)
+		if err != nil {
+			return err
+		}
+		for i, episode := range episodes {
+			prev, known := s.knownState(userID, baseline, episode.EpisodeUUID)
+			ok, reason, completed := applyPlayback(prev, known, in)
+			result.Episodes = append(result.Episodes, episodeOutcome{Episode: episode.EpisodeUUID, Reason: reason})
+			if !ok {
+				continue
+			}
+			status := int64(pc.StatusInProgress)
+			if completed {
+				status = pc.StatusCompleted
+			}
+			writes = append(writes, write{index: i, next: pc.EpisodeProgress{
+				EpisodeUUID:   episode.EpisodeUUID,
+				PodcastUUID:   episode.PodcastUUID,
+				PlayedUpTo:    in.PositionSeconds,
+				PlayingStatus: status,
+				Duration:      firstPositive(in.DurationSeconds, prev.Duration),
+			}})
+		}
+		return nil
+	})
+	if err != nil || len(writes) == 0 {
+		return result, nil, err
+	}
+
+	// 2. Write to PC, outside the lock.
 	cursor, _ := s.store.ProgressCursor(userID)
-	_, err := pc.PushProgress(ctx, link.AccessToken, "pcs-server", next, cursor)
-	if err != nil && link.RefreshToken != "" {
-		if exchange, exErr := pc.ExchangeRefreshToken(ctx, link.RefreshToken, link.Scope); exErr == nil {
-			link.AccessToken = exchange.AccessToken
-			if exchange.RefreshToken != "" {
-				link.RefreshToken = exchange.RefreshToken
-			}
-			_ = s.store.SetPCLink(userID, *link)
-			_, err = pc.PushProgress(ctx, link.AccessToken, "pcs-server", next, cursor)
+	var written []write
+	for _, wr := range writes {
+		_, err := pushProgress(ctx, link.AccessToken, "pcs-server", wr.next, cursor)
+		if err != nil && link.RefreshToken != "" && s.renewLink(ctx, userID, link, locked) {
+			_, err = pushProgress(ctx, link.AccessToken, "pcs-server", wr.next, cursor)
 		}
+		if err != nil {
+			s.logger.Error("playback write-through", "episode", wr.next.EpisodeUUID, "err", err)
+			writeErr = err
+			result.Episodes[wr.index].Reason = "write-failed"
+			continue
+		}
+		result.Episodes[wr.index].Applied = true
+		written = append(written, wr)
+		s.logger.Info("playback write-through",
+			"user", userID, "episode", wr.next.EpisodeUUID,
+			"playedUpTo", wr.next.PlayedUpTo, "status", wr.next.PlayingStatus)
 	}
-	if err != nil {
-		s.logger.Error("playback write-through", "episode", episode.EpisodeUUID, "err", err)
-		return episodeOutcome{}, err
+	if len(written) == 0 {
+		return result, writeErr, nil
 	}
 
-	// Advance the baseline to what we just wrote so the watcher's next poll
+	// 3. Advance the baseline to what we just wrote so the watcher's next poll
 	// treats PC's echo of this change as already-known — no hooks fire, and
-	// the report can't bounce back to its origin.
-	saved := store.EpisodeProgress{
-		EpisodeUUID:   next.EpisodeUUID,
-		PodcastUUID:   next.PodcastUUID,
-		PlayedUpTo:    next.PlayedUpTo,
-		PlayingStatus: next.PlayingStatus,
-		Duration:      next.Duration,
-		// Not part of the report; keep the flags the watcher knows about.
-		Archived: prev.Archived,
-		Reopened: prev.Reopened,
+	// the report can't bounce back to its origin. The guard runs again on the
+	// baseline as it is now: if the app's own upload moved the episode past
+	// this report while the write was in the air, the baseline keeps that.
+	saveErr := locked(func() error {
+		writtenUUIDs := make([]string, 0, len(written))
+		for _, wr := range written {
+			writtenUUIDs = append(writtenUUIDs, wr.next.EpisodeUUID)
+		}
+		baseline, err := s.store.EpisodeProgressFor(userID, writtenUUIDs)
+		if err != nil {
+			return err
+		}
+		var save []store.EpisodeProgress
+		for _, wr := range written {
+			current, known := s.knownState(userID, baseline, wr.next.EpisodeUUID)
+			ok, _, completed := applyPlayback(current, known, in)
+			if !ok {
+				continue
+			}
+			saved := store.EpisodeProgress{
+				EpisodeUUID:   wr.next.EpisodeUUID,
+				PodcastUUID:   wr.next.PodcastUUID,
+				PlayedUpTo:    wr.next.PlayedUpTo,
+				PlayingStatus: wr.next.PlayingStatus,
+				Duration:      wr.next.Duration,
+				// Not part of the report; keep the flags the watcher knows about.
+				Archived: current.Archived,
+				Reopened: current.Reopened,
+			}
+			if completed {
+				saved.Reopened = 0
+			}
+			save = append(save, saved)
+		}
+		if len(save) == 0 {
+			return nil
+		}
+		return s.store.SaveEpisodeProgress(userID, save)
+	})
+	if saveErr != nil {
+		s.logger.Warn("playback report: baseline save", "err", saveErr)
 	}
-	if completed {
-		saved.Reopened = 0
-	}
-	if err := s.store.SaveEpisodeProgress(userID, []store.EpisodeProgress{saved}); err != nil {
-		s.logger.Warn("playback report: baseline save", "err", err)
-	}
+	return result, writeErr, nil
+}
 
-	s.logger.Info("playback write-through",
-		"user", userID, "episode", episode.EpisodeUUID,
-		"playedUpTo", next.PlayedUpTo, "status", next.PlayingStatus)
-	return episodeOutcome{Episode: episode.EpisodeUUID, Applied: true}, nil
+// knownState is what PCS knows of an episode: its baseline row, or — the
+// watcher baseline only knows episodes PC returned to its polls (its seed
+// excludes archived ones) — the replica's, whose deep sweep covers the rest.
+// Without the fallback an old finished episode would read as "unknown" and a
+// stray position report would un-complete it.
+func (s *Server) knownState(userID int64, baseline map[string]store.EpisodeProgress, episodeUUID string) (store.EpisodeProgress, bool) {
+	if prev, known := baseline[episodeUUID]; known {
+		return prev, true
+	}
+	if st, found, err := s.store.LoadReplicaEpisode(userID, episodeUUID); err == nil && found {
+		return store.EpisodeProgress{
+			EpisodeUUID: st.EpisodeUUID, PodcastUUID: st.PodcastUUID,
+			PlayedUpTo: st.PlayedUpTo, PlayingStatus: st.PlayingStatus,
+			Duration: st.Duration, Archived: st.Archived,
+		}, true
+	}
+	return store.EpisodeProgress{}, false
+}
+
+// renewLink exchanges the refresh token for a new access token. Under the
+// user lock, so a concurrent poll can't spend the same (rotating) refresh
+// token; if one already renewed it, that token is used instead.
+func (s *Server) renewLink(ctx context.Context, userID int64, link *store.PCLink, locked func(func() error) error) bool {
+	renewed := false
+	_ = locked(func() error {
+		if current, ok, err := s.store.PCLink(userID); err == nil && ok {
+			if current.AccessToken != link.AccessToken {
+				*link, renewed = current, true
+				return nil
+			}
+			*link = current
+		}
+		if link.RefreshToken == "" {
+			return nil
+		}
+		exchange, err := pc.ExchangeRefreshToken(ctx, link.RefreshToken, link.Scope)
+		if err != nil {
+			return nil
+		}
+		link.AccessToken = exchange.AccessToken
+		if exchange.RefreshToken != "" {
+			link.RefreshToken = exchange.RefreshToken
+		}
+		_ = s.store.SetPCLink(userID, *link)
+		renewed = true
+		return nil
+	})
+	return renewed
 }
 
 // refreshEnclosureIndex rebuilds the enclosure-URL index from the subscribed
-// podcasts' public catalogs. Sequential on purpose: it runs on a lookup miss,
-// which is rare (new feed, new episode), and the catalog is CDN-cached.
+// podcasts' public catalogs, a few catalogs at a time. It runs on a lookup
+// miss, which is rare (new feed, new episode), and fetches every catalog in
+// full — a miss means the index is behind, so nothing is skipped as unchanged.
 func (s *Server) refreshEnclosureIndex(ctx context.Context, userID int64, link *store.PCLink) error {
-	list, err := pc.FetchPodcasts(ctx, link.AccessToken)
+	list, err := fetchPodcasts(ctx, link.AccessToken)
 	if err != nil && link.RefreshToken != "" {
 		if exchange, exErr := pc.ExchangeRefreshToken(ctx, link.RefreshToken, link.Scope); exErr == nil {
 			link.AccessToken = exchange.AccessToken
@@ -310,7 +397,7 @@ func (s *Server) refreshEnclosureIndex(ctx context.Context, userID int64, link *
 				link.RefreshToken = exchange.RefreshToken
 			}
 			_ = s.store.SetPCLink(userID, *link)
-			list, err = pc.FetchPodcasts(ctx, link.AccessToken)
+			list, err = fetchPodcasts(ctx, link.AccessToken)
 		}
 	}
 	if err != nil {
@@ -318,21 +405,31 @@ func (s *Server) refreshEnclosureIndex(ctx context.Context, userID int64, link *
 	}
 	entries := map[string][]store.EpisodeEnclosure{}
 	var failed int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
 	for _, podcast := range list.Podcasts {
-		catalog, err := pc.FetchCatalog(ctx, podcast.UUID)
-		if err != nil {
-			s.logger.Debug("enclosure index: catalog", "podcast", podcast.UUID, "err", err)
-			failed++
-			continue
-		}
-		for _, ep := range catalog.Episodes {
-			entries[podcast.UUID] = append(entries[podcast.UUID], store.EpisodeEnclosure{
-				EpisodeUUID: ep.UUID,
-				PodcastUUID: podcast.UUID,
-				URL:         ep.URL,
-			})
-		}
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			catalog, err := fetchCatalog(ctx, podcast.UUID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				s.logger.Debug("enclosure index: catalog", "podcast", podcast.UUID, "err", err)
+				failed++
+				return
+			}
+			for _, ep := range catalog.Episodes {
+				entries[podcast.UUID] = append(entries[podcast.UUID], store.EpisodeEnclosure{
+					EpisodeUUID: ep.UUID,
+					PodcastUUID: podcast.UUID,
+					URL:         ep.URL,
+				})
+			}
+		})
 	}
+	wg.Wait()
 	if err := s.store.SaveEpisodeEnclosures(userID, entries); err != nil {
 		return err
 	}
@@ -342,3 +439,6 @@ func (s *Server) refreshEnclosureIndex(ctx context.Context, userID int64, link *
 	}
 	return nil
 }
+
+// Overridable for tests.
+var pushProgress = pc.PushProgress

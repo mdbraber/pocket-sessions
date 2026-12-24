@@ -46,15 +46,17 @@ func (s *Server) refreshMirror(ctx context.Context, userID int64) error {
 	if !linked {
 		return errNotLinked
 	}
-	upNext, err := pc.FetchUpNext(ctx, link.AccessToken, "pcs-server")
-	if err != nil {
-		// The access token may have expired — renew via the refresh token and retry once.
+	// The three documents are independent requests: fetch them side by side.
+	docs := fetchMirror(ctx, link.AccessToken, mirrorDocs{})
+	if docs.upNextErr != nil {
+		// The access token may have expired — renew via the refresh token and
+		// retry once (only what failed).
 		if link.RefreshToken == "" {
-			return err
+			return docs.upNextErr
 		}
 		exchange, exErr := pc.ExchangeRefreshToken(ctx, link.RefreshToken, link.Scope)
 		if exErr != nil {
-			return err
+			return docs.upNextErr
 		}
 		link.AccessToken = exchange.AccessToken
 		if exchange.RefreshToken != "" {
@@ -64,32 +66,72 @@ func (s *Server) refreshMirror(ctx context.Context, userID int64) error {
 			link.Email = exchange.Email
 		}
 		_ = s.store.SetPCLink(userID, link)
-		upNext, err = pc.FetchUpNext(ctx, link.AccessToken, "pcs-server")
-		if err != nil {
-			return err
+		docs = fetchMirror(ctx, link.AccessToken, docs)
+		if docs.upNextErr != nil {
+			return docs.upNextErr
 		}
 	}
-	if err := s.store.SaveMirror(userID, "up_next", upNext); err != nil {
+	if err := s.store.SaveMirror(userID, "up_next", docs.upNext); err != nil {
 		return err
 	}
 	// History and the podcast list are bigger and change more slowly; a failure
 	// there must not lose the queue we just stored, so they only warn.
-	if history, hErr := pc.FetchHistory(ctx, link.AccessToken); hErr == nil {
-		if sErr := s.store.SaveMirror(userID, "history", history); sErr != nil {
+	if docs.historyErr == nil {
+		if sErr := s.store.SaveMirror(userID, "history", docs.history); sErr != nil {
 			s.logger.Warn("mirror save (history)", "err", sErr)
 		}
 	} else {
-		s.logger.Warn("mirror fetch (history)", "err", hErr)
+		s.logger.Warn("mirror fetch (history)", "err", docs.historyErr)
 	}
-	if podcasts, pErr := pc.FetchPodcasts(ctx, link.AccessToken); pErr == nil {
-		s.enrichPodcasts(ctx, &podcasts)
-		if sErr := s.store.SaveMirror(userID, "podcasts", podcasts); sErr != nil {
+	if docs.podcastsErr == nil {
+		s.enrichPodcasts(ctx, &docs.podcasts)
+		if sErr := s.store.SaveMirror(userID, "podcasts", docs.podcasts); sErr != nil {
 			s.logger.Warn("mirror save (podcasts)", "err", sErr)
 		}
 	} else {
-		s.logger.Warn("mirror fetch (podcasts)", "err", pErr)
+		s.logger.Warn("mirror fetch (podcasts)", "err", docs.podcastsErr)
 	}
 	return nil
+}
+
+// Overridable for tests.
+var (
+	fetchUpNext   = pc.FetchUpNext
+	fetchHistory  = pc.FetchHistory
+	fetchPodcasts = pc.FetchPodcasts
+	fetchCatalog  = pc.FetchCatalog
+)
+
+// mirrorDocs is one round of mirror fetches. done marks the documents a
+// round already has, so a retry only repeats what failed.
+type mirrorDocs struct {
+	done bool
+
+	upNext      pc.UpNext
+	upNextErr   error
+	history     pc.History
+	historyErr  error
+	podcasts    pc.PodcastList
+	podcastsErr error
+}
+
+// fetchMirror fetches the three mirror documents concurrently, skipping the
+// ones prev already fetched successfully.
+func fetchMirror(ctx context.Context, accessToken string, prev mirrorDocs) mirrorDocs {
+	docs := prev
+	var wg sync.WaitGroup
+	if !prev.done || prev.upNextErr != nil {
+		wg.Go(func() { docs.upNext, docs.upNextErr = fetchUpNext(ctx, accessToken, "pcs-server") })
+	}
+	if !prev.done || prev.historyErr != nil {
+		wg.Go(func() { docs.history, docs.historyErr = fetchHistory(ctx, accessToken) })
+	}
+	if !prev.done || prev.podcastsErr != nil {
+		wg.Go(func() { docs.podcasts, docs.podcastsErr = fetchPodcasts(ctx, accessToken) })
+	}
+	wg.Wait()
+	docs.done = true
+	return docs
 }
 
 // enrichPodcasts fills titles/authors: PC's sync list carries only uuids, so

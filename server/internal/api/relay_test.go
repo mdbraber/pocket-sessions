@@ -99,6 +99,9 @@ func TestRelayGateForwardObserve(t *testing.T) {
 type pollRecorder struct {
 	mu    sync.Mutex
 	calls int
+	// When set, ObserveAppRecords waits on it — a watcher stuck behind PC.
+	blockObserve chan struct{}
+	observed     int
 }
 
 func (p *pollRecorder) PollUser(ctx context.Context, userID int64) error {
@@ -116,7 +119,18 @@ func (p *pollRecorder) WithUserLock(userID int64, fn func() error) error {
 	return fn()
 }
 
+func (p *pollRecorder) BeginExternalWrite(userID int64, episodeUUIDs []string) func() {
+	return func() {}
+}
+
 func (p *pollRecorder) ObserveAppRecords(userID int64, episodes []pc.EpisodeProgress) error {
+	p.mu.Lock()
+	block := p.blockObserve
+	p.observed++
+	p.mu.Unlock()
+	if block != nil {
+		<-block
+	}
 	return nil
 }
 
@@ -264,5 +278,159 @@ func TestRelayOversizeAndRedirect(t *testing.T) {
 	s.handleRelay(rec, req)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://elsewhere.example/" {
 		t.Fatalf("redirect: status %d location %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// A slow observer must never hold a relayed request: the handler returns (and
+// gives its relay slot back) while the watcher is stuck, and once the queue
+// is full further exchanges are dropped, not waited for.
+func TestRelayNeverWaitsForObserver(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	oldUpstream, oldWorkers, oldLen := relayUpstream, observeWorkers, observeQueueLen
+	relayUpstream, observeWorkers, observeQueueLen = upstream.URL, 1, 2
+	defer func() { relayUpstream, observeWorkers, observeQueueLen = oldUpstream, oldWorkers, oldLen }()
+
+	s, _ := relayTestServer(t)
+	poller := &pollRecorder{blockObserve: make(chan struct{})}
+	s.progress = poller
+	defer close(poller.blockObserve)
+
+	body := pc.BuildProgressPushForTest("dev", pc.EpisodeProgress{
+		EpisodeUUID: "ep-1", PodcastUUID: "pod-1", PlayedUpTo: 77, PlayingStatus: 2, Duration: 500,
+	}, 1_700_000_000_000, 9)
+
+	// One exchange occupies the only worker, two fill the queue, the rest
+	// don't fit. Every request must still come back promptly.
+	for i := range 6 {
+		done := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "/pcapi/user/sync/update", bytes.NewReader(body))
+			req.Header.Set("X-PCS-Proxy-Token", "tok-relay")
+			rec := httptest.NewRecorder()
+			s.handleRelay(rec, req)
+			done <- rec.Code
+		}()
+		select {
+		case code := <-done:
+			if code != http.StatusOK {
+				t.Fatalf("request %d: status %d", i, code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d waited for the observer", i)
+		}
+	}
+	if len(relaySlots) != 0 {
+		t.Errorf("relay slots still held: %d", len(relaySlots))
+	}
+	poller.mu.Lock()
+	observed := poller.observed
+	poller.mu.Unlock()
+	if observed > 1 {
+		t.Errorf("observer ran %d exchanges at once with one worker", observed)
+	}
+	s.observe.mu.Lock()
+	queued := len(s.observe.jobs)
+	s.observe.mu.Unlock()
+	if queued > 2 {
+		t.Errorf("queue holds %d jobs, cap is 2", queued)
+	}
+}
+
+// The response reaches the client while upstream is still sending: the first
+// chunk is on the wire before the last one exists.
+func TestRelayStreamsResponse(t *testing.T) {
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("first-"))
+		w.(http.Flusher).Flush()
+		<-finish
+		_, _ = w.Write([]byte("last"))
+	}))
+	defer upstream.Close()
+	oldUpstream := relayUpstream
+	relayUpstream = upstream.URL
+	defer func() { relayUpstream = oldUpstream }()
+
+	s, _ := relayTestServer(t)
+	front := httptest.NewServer(http.HandlerFunc(s.handleRelay))
+	defer front.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, front.URL+"/pcapi/user/sync/update", nil)
+	req.Header.Set("X-PCS-Proxy-Token", "tok-relay")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		close(finish)
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, 6)
+	got := make(chan error, 1)
+	go func() { _, err := io.ReadFull(resp.Body, first); got <- err }()
+	select {
+	case err := <-got:
+		if err != nil || string(first) != "first-" {
+			t.Errorf("first chunk = %q err=%v", first, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("first chunk was held back until upstream finished")
+	}
+	close(finish)
+	rest, _ := io.ReadAll(resp.Body)
+	if string(rest) != "last" {
+		t.Errorf("rest = %q", rest)
+	}
+}
+
+// A response larger than the observer's cap still reaches the client whole;
+// only the observation is skipped.
+func TestRelayOverCapResponsePassesThrough(t *testing.T) {
+	big := bytes.Repeat([]byte("x"), 100)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(big)
+	}))
+	defer upstream.Close()
+	oldUpstream, oldCap := relayUpstream, relayBodyCap
+	relayUpstream, relayBodyCap = upstream.URL, 16
+	defer func() { relayUpstream, relayBodyCap = oldUpstream, oldCap }()
+
+	s, _ := relayTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/pcapi/user/sync/update", nil)
+	req.Header.Set("X-PCS-Proxy-Token", "tok-relay")
+	rec := httptest.NewRecorder()
+	s.handleRelay(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), big) {
+		t.Fatalf("status %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// The nudge's poll goes through the relay's debounce: a sync through the
+// relay followed by the app's nudge is one leading and one trailing poll, not
+// three.
+func TestNudgeSharesRelayDebounce(t *testing.T) {
+	s, _ := relayTestServer(t)
+	s.pusher = nopPusher{}
+	poller := &pollRecorder{}
+	s.progress = poller
+
+	s.triggerRelayPoll(1) // the relayed sync
+	rec := httptest.NewRecorder()
+	s.handleNudge(rec, httptest.NewRequest(http.MethodPost, "/session/v1/nudge", nil), 1)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("nudge status %d", rec.Code)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := poller.count(); got != 1 {
+		t.Fatalf("polls right after sync+nudge = %d, want 1 (the leading one)", got)
+	}
+	deadline := time.Now().Add(9 * time.Second)
+	for poller.count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := poller.count(); got != 2 {
+		t.Errorf("total polls = %d, want 2", got)
 	}
 }

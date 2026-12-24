@@ -27,7 +27,7 @@ SET pc_email = excluded.pc_email, pc_refresh_token = excluded.pc_refresh_token,
 
 func (s *Store) PCLink(userID int64) (PCLink, bool, error) {
 	var link PCLink
-	err := s.db.QueryRow(`SELECT pc_email, pc_refresh_token, pc_access_token, pc_scope FROM pc_links WHERE user_id = ?`, userID).
+	err := s.rdb.QueryRow(`SELECT pc_email, pc_refresh_token, pc_access_token, pc_scope FROM pc_links WHERE user_id = ?`, userID).
 		Scan(&link.Email, &link.RefreshToken, &link.AccessToken, &link.Scope)
 	if err == sql.ErrNoRows {
 		return PCLink{}, false, nil
@@ -44,7 +44,7 @@ func (s *Store) DeletePCLink(userID int64) error {
 // account (case-insensitive) — one of the ways an enrollment proves it's welcome.
 func (s *Store) PCLinkEmailExists(email string) (bool, error) {
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pc_links WHERE lower(pc_email) = lower(?)`, email).Scan(&n); err != nil {
+	if err := s.rdb.QueryRow(`SELECT COUNT(*) FROM pc_links WHERE lower(pc_email) = lower(?)`, email).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil
@@ -54,7 +54,7 @@ func (s *Store) PCLinkEmailExists(email string) (bool, error) {
 // fresh server trusts its first enrollment (there is nothing to protect yet).
 func (s *Store) HasPCLinks() (bool, error) {
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pc_links`).Scan(&n); err != nil {
+	if err := s.rdb.QueryRow(`SELECT COUNT(*) FROM pc_links`).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil

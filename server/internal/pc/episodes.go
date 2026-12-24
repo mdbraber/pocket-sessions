@@ -28,7 +28,7 @@ func FetchPodcastEpisodes(ctx context.Context, accessToken, podcastUUID string) 
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := &http.Client{Timeout: 45 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

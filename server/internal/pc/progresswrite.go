@@ -60,7 +60,7 @@ func PushProgress(ctx context.Context, accessToken, deviceID string, ep EpisodeP
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ProgressSync{}, err

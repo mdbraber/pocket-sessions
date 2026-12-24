@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // The wire shapes mirror the iOS client's Codable payloads: session/preset
@@ -20,6 +21,32 @@ type Record struct {
 type SeenLedger struct {
 	SeenAt   map[string]int64 `json:"seenAt"`
 	UnseenAt map[string]int64 `json:"unseenAt"`
+
+	// The stored document, when this ledger came out of ChangesSince: it is
+	// served as it is rather than parsed and encoded again on every fetch.
+	raw json.RawMessage
+}
+
+// MarshalJSON writes the stored document untouched when there is one.
+func (l SeenLedger) MarshalJSON() ([]byte, error) {
+	if l.raw != nil {
+		return l.raw, nil
+	}
+	type plain SeenLedger
+	return json.Marshal(plain(l))
+}
+
+// Maps returns the two ledger maps, parsing the stored document on first use.
+func (l *SeenLedger) Maps() (seenAt, unseenAt map[string]int64) {
+	if l.raw != nil && l.SeenAt == nil && l.UnseenAt == nil {
+		var doc struct {
+			SeenAt   map[string]int64 `json:"seenAt"`
+			UnseenAt map[string]int64 `json:"unseenAt"`
+		}
+		_ = json.Unmarshal(l.raw, &doc)
+		l.SeenAt, l.UnseenAt = doc.SeenAt, doc.UnseenAt
+	}
+	return l.SeenAt, l.UnseenAt
 }
 
 // PlaybackPointer is the "what's playing where" document — an opaque client
@@ -56,12 +83,20 @@ func (s *Store) BumpNudge(userID int64, deviceID string) error {
 
 // ApplyChanges merges a client batch and returns the new cursor. Merge rules
 // mirror SessionCloudSync exactly:
-//   - sessions / presets: last-writer-wins per record on updatedAt
+//   - sessions / presets: last-writer-wins per record on updatedAt; a record
+//     re-uploaded exactly as stored (same stamp, payload and deleted flag) is
+//     not a change — it gets no new cursor and wakes no device
 //   - offeredThrough: monotonic max per podcast (a lower date would re-offer
 //     episodes another device already triaged away)
 //   - seen-ledger: union-newest of both maps; entries never die by omission
 //     from one side, only by both sides having pruned them
 func (s *Store) ApplyChanges(userID int64, in Changes) (int64, bool, error) {
+	if in.Ledger != nil {
+		// Held through the commit: the parsed ledger this merge reads from the
+		// cache must be the one the previous merge committed.
+		s.ledgerMu.Lock()
+		defer s.ledgerMu.Unlock()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, false, err
@@ -80,12 +115,14 @@ func (s *Store) ApplyChanges(userID int64, in Changes) (int64, bool, error) {
 	}{{"sessions", in.Sessions}, {"presets", in.Presets}} {
 		for _, r := range table.recs {
 			res, err := tx.Exec(fmt.Sprintf(`
-INSERT INTO %s (user_id, uuid, payload, updated_at, deleted, cursor)
+INSERT INTO %[1]s (user_id, uuid, payload, updated_at, deleted, cursor)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(user_id, uuid) DO UPDATE
 SET payload = excluded.payload, updated_at = excluded.updated_at,
     deleted = excluded.deleted, cursor = excluded.cursor
-WHERE excluded.updated_at >= %s.updated_at`, table.name, table.name),
+WHERE excluded.updated_at > %[1]s.updated_at
+   OR (excluded.updated_at = %[1]s.updated_at
+       AND (excluded.payload != %[1]s.payload OR excluded.deleted != %[1]s.deleted))`, table.name),
 				userID, r.UUID, string(r.Payload), r.UpdatedAt, r.Deleted, cursor)
 			if err != nil {
 				return 0, false, err
@@ -125,8 +162,9 @@ WHERE excluded.updated_at > active_playback.updated_at`,
 		}
 	}
 
+	var newLedger *SeenLedger
 	if in.Ledger != nil {
-		merged, didChange, err := mergeLedger(tx, userID, *in.Ledger)
+		merged, didChange, err := s.mergeLedger(tx, userID, *in.Ledger)
 		if err != nil {
 			return 0, false, err
 		}
@@ -142,6 +180,7 @@ ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, cursor = excluded
 				return 0, false, err
 			}
 			changed = true
+			newLedger = &merged
 		}
 	}
 
@@ -155,7 +194,24 @@ ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, cursor = excluded
 			return 0, false, err
 		}
 	}
-	return cursor, changed, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	if newLedger != nil {
+		s.ledgerCache[userID] = *newLedger // under ledgerMu, see above
+	}
+	return cursor, changed, nil
+}
+
+// Cursor returns the user's current change cursor — one row, for callers
+// that only need the number to put in a push.
+func (s *Store) Cursor(userID int64) (int64, error) {
+	var cursor int64
+	err := s.rdb.QueryRow(`SELECT COALESCE(cursor, 0) FROM meta WHERE user_id = ?`, userID).Scan(&cursor)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return cursor, err
 }
 
 // ChangesSince returns deltas for sessions/presets (records with cursor >
@@ -164,7 +220,7 @@ ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, cursor = excluded
 func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 	out := Changes{}
 	var nudge NudgeInfo
-	err := s.db.QueryRow(`SELECT COALESCE(cursor, 0), COALESCE(nudge_seq, 0), COALESCE(nudge_device, '') FROM meta WHERE user_id = ?`, userID).
+	err := s.rdb.QueryRow(`SELECT COALESCE(cursor, 0), COALESCE(nudge_seq, 0), COALESCE(nudge_device, '') FROM meta WHERE user_id = ?`, userID).
 		Scan(&out.Cursor, &nudge.Seq, &nudge.DeviceID)
 	if err != nil && err != sql.ErrNoRows {
 		return out, err
@@ -183,7 +239,7 @@ func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 		table string
 		dest  *[]Record
 	}{{"sessions", &out.Sessions}, {"presets", &out.Presets}} {
-		rows, err := s.db.Query(fmt.Sprintf(
+		rows, err := s.rdb.Query(fmt.Sprintf(
 			`SELECT uuid, updated_at, payload, deleted FROM %s WHERE user_id = ? AND cursor > ?`, q.table), userID, since)
 		if err != nil {
 			return out, err
@@ -202,7 +258,7 @@ func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 	}
 
 	offered := map[string]int64{}
-	rows, err := s.db.Query(`SELECT podcast_uuid, date FROM offered_through WHERE user_id = ? AND cursor > ?`, userID, since)
+	rows, err := s.rdb.Query(`SELECT podcast_uuid, date FROM offered_through WHERE user_id = ? AND cursor > ?`, userID, since)
 	if err != nil {
 		return out, err
 	}
@@ -222,11 +278,10 @@ func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 
 	var ledgerPayload string
 	var ledgerCursor int64
-	err = s.db.QueryRow(`SELECT payload, cursor FROM seen_ledger WHERE user_id = ?`, userID).Scan(&ledgerPayload, &ledgerCursor)
+	err = s.rdb.QueryRow(`SELECT payload, cursor FROM seen_ledger WHERE user_id = ?`, userID).Scan(&ledgerPayload, &ledgerCursor)
 	if err == nil && ledgerCursor > since {
-		var ledger SeenLedger
-		if err := json.Unmarshal([]byte(ledgerPayload), &ledger); err == nil {
-			out.Ledger = &ledger
+		if json.Valid([]byte(ledgerPayload)) {
+			out.Ledger = &SeenLedger{raw: json.RawMessage(ledgerPayload)}
 		}
 	} else if err != nil && err != sql.ErrNoRows {
 		return out, err
@@ -235,7 +290,7 @@ func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 	var playbackPayload string
 	var playback PlaybackPointer
 	var playbackCursor int64
-	err = s.db.QueryRow(`SELECT payload, updated_at, cursor FROM active_playback WHERE user_id = ?`, userID).
+	err = s.rdb.QueryRow(`SELECT payload, updated_at, cursor FROM active_playback WHERE user_id = ?`, userID).
 		Scan(&playbackPayload, &playback.UpdatedAt, &playbackCursor)
 	if err == nil && playbackCursor > since {
 		playback.Payload = json.RawMessage(playbackPayload)
@@ -246,47 +301,82 @@ func (s *Store) ChangesSince(userID, since int64) (Changes, error) {
 	return out, nil
 }
 
-func mergeLedger(tx *sql.Tx, userID int64, incoming SeenLedger) (SeenLedger, bool, error) {
-	current := SeenLedger{SeenAt: map[string]int64{}, UnseenAt: map[string]int64{}}
-	var payload string
-	err := tx.QueryRow(`SELECT payload FROM seen_ledger WHERE user_id = ?`, userID).Scan(&payload)
-	if err != nil && err != sql.ErrNoRows {
-		return current, false, err
+// Ledger entries older than this are dropped when the ledger is next written
+// and ignored on the way in. The client keeps 90 days of triage decisions and
+// filters by that window both when it uploads and when it applies what the
+// server returns (InboxStore.seenRetention), so an entry this old is one no
+// device would accept anyway; the extra week absorbs clock differences.
+const ledgerRetention = (90 + 7) * 24 * time.Hour
+
+// mergeLedger unions an uploaded ledger into the stored one. The stored
+// ledger is kept parsed in memory, so the usual upload — a device re-sending
+// what the server already holds — costs one pass over the upload and neither
+// parses nor rewrites the stored document. Callers hold ledgerMu.
+func (s *Store) mergeLedger(tx *sql.Tx, userID int64, incoming SeenLedger) (SeenLedger, bool, error) {
+	current, ok := s.ledgerCache[userID]
+	if !ok {
+		current = SeenLedger{}
+		var payload string
+		err := tx.QueryRow(`SELECT payload FROM seen_ledger WHERE user_id = ?`, userID).Scan(&payload)
+		if err != nil && err != sql.ErrNoRows {
+			return current, false, err
+		}
+		if err == nil {
+			_ = json.Unmarshal([]byte(payload), &current)
+		}
+		if current.SeenAt == nil {
+			current.SeenAt = map[string]int64{}
+		}
+		if current.UnseenAt == nil {
+			current.UnseenAt = map[string]int64{}
+		}
+		s.ledgerCache[userID] = current
 	}
-	if err == nil {
-		_ = json.Unmarshal([]byte(payload), &current)
+	cutoff := time.Now().Add(-ledgerRetention).UnixMilli()
+	if !addsNewer(current.SeenAt, incoming.SeenAt, cutoff) && !addsNewer(current.UnseenAt, incoming.UnseenAt, cutoff) {
+		return current, false, nil
 	}
+	// The cached maps are never modified in place: a rolled-back transaction
+	// must leave them as the database has them.
 	merged := SeenLedger{
-		SeenAt:   unionNewest(current.SeenAt, incoming.SeenAt),
-		UnseenAt: unionNewest(current.UnseenAt, incoming.UnseenAt),
+		SeenAt:   unionNewest(current.SeenAt, incoming.SeenAt, cutoff),
+		UnseenAt: unionNewest(current.UnseenAt, incoming.UnseenAt, cutoff),
 	}
-	changed := !equalMaps(merged.SeenAt, current.SeenAt) || !equalMaps(merged.UnseenAt, current.UnseenAt)
-	return merged, changed, nil
+	return merged, true, nil
 }
 
-func unionNewest(a, b map[string]int64) map[string]int64 {
+// addsNewer reports whether b holds an entry (inside the retention window)
+// that a lacks or holds an older stamp for.
+func addsNewer(a, b map[string]int64, cutoff int64) bool {
+	for k, v := range b {
+		if v < cutoff {
+			continue
+		}
+		if cur, ok := a[k]; !ok || v > cur {
+			return true
+		}
+	}
+	return false
+}
+
+// unionNewest merges two ledger maps, newest stamp per key, leaving out
+// entries older than cutoff.
+func unionNewest(a, b map[string]int64, cutoff int64) map[string]int64 {
 	out := make(map[string]int64, len(a)+len(b))
 	for k, v := range a {
-		out[k] = v
+		if v >= cutoff {
+			out[k] = v
+		}
 	}
 	for k, v := range b {
+		if v < cutoff {
+			continue
+		}
 		if cur, ok := out[k]; !ok || v > cur {
 			out[k] = v
 		}
 	}
 	return out
-}
-
-func equalMaps(a, b map[string]int64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }
 
 func nextCursor(tx *sql.Tx, userID int64) (int64, error) {
@@ -326,7 +416,7 @@ type Device struct {
 // DevicesExcept lists the user's registered devices minus the originator —
 // the push fan-out set.
 func (s *Store) DevicesExcept(userID int64, exceptDeviceID string) ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, apns_token, apns_env FROM devices WHERE user_id = ? AND device_id != ?`,
+	rows, err := s.rdb.Query(`SELECT device_id, apns_token, apns_env FROM devices WHERE user_id = ? AND device_id != ?`,
 		userID, exceptDeviceID)
 	if err != nil {
 		return nil, err

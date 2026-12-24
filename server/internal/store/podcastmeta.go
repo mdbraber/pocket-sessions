@@ -4,7 +4,7 @@ package store
 // The table stays small (one row per subscription ever seen), so reading it
 // whole is simpler than IN-clause plumbing.
 func (s *Store) AllPodcastMeta() (map[string][2]string, error) {
-	rows, err := s.db.Query(`SELECT uuid, title, author FROM podcast_meta`)
+	rows, err := s.rdb.Query(`SELECT uuid, title, author FROM podcast_meta`)
 	if err != nil {
 		return nil, err
 	}

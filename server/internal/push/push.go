@@ -14,7 +14,8 @@ import (
 
 type Pusher interface {
 	// NotifyChanged tells every device in the fan-out set that the user's data
-	// moved past `cursor`. Implementations debounce internally.
+	// moved past `cursor`. Implementations send the first change at once and
+	// coalesce the ones that follow within a short window.
 	NotifyChanged(userID int64, cursor int64, devices []store.Device)
 	// NotifyNewEpisodes shows visible "new episode" notifications on every
 	// device — the fork's replacement for PC's own episode pushes (which can
@@ -54,45 +55,60 @@ type EpisodeAlert struct {
 
 const debounce = 2 * time.Second
 
-// debouncer coalesces bursts of NotifyChanged per user: one flush per burst,
-// carrying the latest cursor and device set. Shared by the log and APNs pushers.
+// debouncer coalesces bursts of NotifyChanged per user. The first change goes
+// out at once (the leading edge — a lone change used to sit out the whole
+// window before any device heard of it); changes that follow inside the
+// window ride one flush at its end, carrying the latest cursor and device
+// set. Shared by the log and APNs pushers.
 type debouncer struct {
-	flush func(userID int64, cursor int64, devices []store.Device)
+	flush  func(userID int64, cursor int64, devices []store.Device)
+	window time.Duration
 
 	mu      sync.Mutex
-	pending map[int64]*pendingPush
+	pending map[int64]*pendingPush // users with a window open
 }
 
 type pendingPush struct {
-	timer   *time.Timer
+	dirty   bool // a change arrived after the window's opening flush
 	cursor  int64
 	devices []store.Device
 }
 
 func newDebouncer(flush func(int64, int64, []store.Device)) *debouncer {
-	return &debouncer{flush: flush, pending: map[int64]*pendingPush{}}
+	return &debouncer{flush: flush, window: debounce, pending: map[int64]*pendingPush{}}
 }
 
 func (d *debouncer) NotifyChanged(userID int64, cursor int64, devices []store.Device) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if existing, ok := d.pending[userID]; ok {
-		existing.cursor = cursor
-		existing.devices = devices
-		return // timer already running; latest cursor rides the same flush
+	if open, ok := d.pending[userID]; ok {
+		open.dirty, open.cursor, open.devices = true, cursor, devices
+		d.mu.Unlock()
+		return // latest cursor rides the flush at the end of the window
 	}
-	pend := &pendingPush{cursor: cursor, devices: devices}
-	pend.timer = time.AfterFunc(debounce, func() {
-		d.mu.Lock()
-		flush := d.pending[userID]
+	d.pending[userID] = &pendingPush{}
+	time.AfterFunc(d.window, func() { d.windowEnd(userID) })
+	d.mu.Unlock()
+	// Off the caller's goroutine, as the timer's flush always was: an APNs
+	// round trip must not hold up the request that caused it.
+	go d.flush(userID, cursor, devices)
+}
+
+// windowEnd sends what gathered during the window, if anything, and then
+// keeps the window open for another round so a long burst stays at one push
+// per window.
+func (d *debouncer) windowEnd(userID int64) {
+	d.mu.Lock()
+	open := d.pending[userID]
+	if open == nil || !open.dirty {
 		delete(d.pending, userID)
 		d.mu.Unlock()
-		if flush == nil {
-			return
-		}
-		d.flush(userID, flush.cursor, flush.devices)
-	})
-	d.pending[userID] = pend
+		return
+	}
+	cursor, devices := open.cursor, open.devices
+	*open = pendingPush{}
+	time.AfterFunc(d.window, func() { d.windowEnd(userID) })
+	d.mu.Unlock()
+	d.flush(userID, cursor, devices)
 }
 
 // LogPusher logs what an APNs pusher would send.

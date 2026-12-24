@@ -21,7 +21,7 @@ ON CONFLICT(user_id, kind) DO UPDATE SET payload = excluded.payload, fetched_at 
 // Mirror returns the stored document and when it was fetched ("" if never).
 func (s *Store) Mirror(userID int64, kind string) (json.RawMessage, string, error) {
 	var payload, fetchedAt string
-	err := s.db.QueryRow(`SELECT payload, fetched_at FROM mirror WHERE user_id = ? AND kind = ?`, userID, kind).
+	err := s.rdb.QueryRow(`SELECT payload, fetched_at FROM mirror WHERE user_id = ? AND kind = ?`, userID, kind).
 		Scan(&payload, &fetchedAt)
 	if err != nil {
 		return nil, "", err

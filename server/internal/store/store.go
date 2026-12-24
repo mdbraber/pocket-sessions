@@ -8,30 +8,66 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite" // pure-Go driver: no cgo, trivial cross-compile for the VPS
 )
 
 type Store struct {
-	db *sql.DB
+	// db is the single write connection: every Exec and every transaction goes
+	// through it. rdb is a small read-only pool — in WAL mode readers never
+	// wait for the writer, so a slow write no longer queues every request.
+	db  *sql.DB
+	rdb *sql.DB
+
+	// Token → user cache (see UserForToken).
+	tokenMu    sync.Mutex
+	tokenCache map[string]cachedToken
+	tokenGen   uint64 // bumped by invalidateTokens
+
+	// The seen-ledger, parsed, per user (see mergeLedger). ledgerMu is held
+	// from before the merge until the commit has updated the cache.
+	ledgerMu    sync.Mutex
+	ledgerCache map[int64]SeenLedger
 }
 
+const readPoolSize = 4
+
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	const pragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&"+pragmas)
 	if err != nil {
 		return nil, err
 	}
-	// SQLite + this driver want a single writer; the busy timeout covers readers.
+	// SQLite + this driver want a single writer; the busy timeout covers the
+	// moments another process (pcs link, a backup) holds the file.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, tokenCache: map[string]cachedToken{}, ledgerCache: map[int64]SeenLedger{}}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	// Opened after the migration, so the file is already in WAL mode (the
+	// journal mode is a property of the file, not the connection).
+	rdb, err := sql.Open("sqlite", path+"?"+pragmas+"&_pragma=query_only(1)")
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	rdb.SetMaxOpenConns(readPoolSize)
+	rdb.SetMaxIdleConns(readPoolSize)
+	s.rdb = rdb
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	rerr := s.rdb.Close()
+	if err := s.db.Close(); err != nil {
+		return err
+	}
+	return rerr
+}
 
 func (s *Store) migrate() error {
 	_, err := s.db.Exec(`
@@ -188,8 +224,19 @@ CREATE TABLE IF NOT EXISTS hook_outbox (
     last_error      TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS catalog_state (
+    user_id       INTEGER NOT NULL, -- what the episode watcher last processed of a
+    podcast_uuid  TEXT NOT NULL,    -- podcast's public catalog: HTTP validators for a
+    etag          TEXT NOT NULL DEFAULT '', -- conditional request, and a body hash for
+    last_modified TEXT NOT NULL DEFAULT '', -- servers that ignore them (see watch.go)
+    body_hash     TEXT NOT NULL DEFAULT '',
+    checked_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, podcast_uuid)
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_cursor ON sessions(user_id, cursor);
 CREATE INDEX IF NOT EXISTS idx_presets_cursor  ON presets(user_id, cursor);
+CREATE INDEX IF NOT EXISTS idx_enclosures_podcast ON episode_enclosures(user_id, podcast_uuid);
+CREATE INDEX IF NOT EXISTS idx_seen_episodes_podcast ON seen_episodes(user_id, podcast_uuid);
 `)
 	if err != nil {
 		return err
@@ -243,25 +290,67 @@ func (s *Store) EnsureBootstrapUser(token string) error {
 		if _, err := s.db.Exec(`INSERT OR IGNORE INTO tokens(token, user_id, label) VALUES (?, 1, 'bootstrap')`, token); err != nil {
 			return err
 		}
+		s.invalidateTokens()
 	}
 	return nil
 }
 
-// UserForToken resolves a bearer token; ("", 0) means unauthenticated.
+// How long a resolved token is trusted without re-reading the table. Every
+// change this process makes drops the cache at once (invalidateTokens); the
+// TTL only bounds how long a row removed by hand (sqlite3 on the VPS) keeps
+// authenticating.
+const tokenCacheTTL = time.Minute
+
+type cachedToken struct {
+	userID  int64
+	expires time.Time
+}
+
+// UserForToken resolves a bearer token; ("", 0) means unauthenticated. Hits
+// are cached in memory — this runs on every request, relay included. Misses
+// are never cached: an unknown token always reads the table, so a token
+// created elsewhere works at once and junk tokens cannot grow the map.
 func (s *Store) UserForToken(token string) (int64, error) {
-	var id int64
-	err := s.db.QueryRow(`SELECT user_id FROM tokens WHERE token = ?`, token).Scan(&id)
-	if err == sql.ErrNoRows {
-		return 0, nil
+	now := time.Now()
+	s.tokenMu.Lock()
+	hit, ok := s.tokenCache[token]
+	gen := s.tokenGen
+	s.tokenMu.Unlock()
+	if ok && now.Before(hit.expires) {
+		return hit.userID, nil
 	}
+	var id int64
+	err := s.rdb.QueryRow(`SELECT user_id FROM tokens WHERE token = ?`, token).Scan(&id)
+	if err == sql.ErrNoRows {
+		err = nil
+	}
+	s.tokenMu.Lock()
+	switch {
+	case err != nil || id == 0:
+		delete(s.tokenCache, token)
+	case gen == s.tokenGen:
+		// Only when no token write happened while we read: a lookup that
+		// raced a revoke must not put the revoked token back.
+		s.tokenCache[token] = cachedToken{userID: id, expires: now.Add(tokenCacheTTL)}
+	}
+	s.tokenMu.Unlock()
 	return id, err
+}
+
+// invalidateTokens drops every cached lookup; called after any write to the
+// tokens table.
+func (s *Store) invalidateTokens() {
+	s.tokenMu.Lock()
+	clear(s.tokenCache)
+	s.tokenGen++
+	s.tokenMu.Unlock()
 }
 
 // HasTokens reports whether any token exists — when none do (fresh local dev
 // database, no PCS_AUTH_TOKEN), the API runs open as user 1.
 func (s *Store) HasTokens() (bool, error) {
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tokens`).Scan(&n); err != nil {
+	if err := s.rdb.QueryRow(`SELECT EXISTS(SELECT 1 FROM tokens)`).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil
@@ -279,7 +368,15 @@ func (s *Store) CreateToken(userID int64, label string) (string, error) {
 	if _, err := s.db.Exec(`INSERT INTO tokens(token, user_id, label) VALUES (?, ?, ?)`, token, userID, label); err != nil {
 		return "", err
 	}
+	s.invalidateTokens()
 	return token, nil
+}
+
+// RevokeToken deletes a token; it stops authenticating immediately.
+func (s *Store) RevokeToken(token string) error {
+	_, err := s.db.Exec(`DELETE FROM tokens WHERE token = ?`, token)
+	s.invalidateTokens()
+	return err
 }
 
 func newID() string {

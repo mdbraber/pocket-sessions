@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mdbraber/pocket-sessions-server/internal/pc"
@@ -29,13 +30,28 @@ var relayUpstream = "https://api.pocketcasts.com"
 
 var relayBodyCap int64 = 64 << 20 // var so tests can shrink it
 
-// At most this many relayed exchanges in flight, and this many being parsed
-// for observation: each can hold up to relayBodyCap of request and response
-// bytes (plus a decompressed copy), so an unbounded burst could exhaust the
-// VPS's memory.
+// At most this many relayed exchanges in flight: each holds its request body
+// (up to relayBodyCap) and, for the endpoints the observer parses, a copy of
+// the response.
+var relaySlots = make(chan struct{}, 8)
+
+// One client for every relayed request, on the transport all Pocket Casts
+// calls share, so the app's sync reuses a warm connection. Redirects pass
+// through to the client as they are: following them here would turn a
+// redirected POST into a body-less GET.
+var relayClient = &http.Client{
+	Timeout:       90 * time.Second,
+	Transport:     pc.Transport,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// Observation limits: this many exchanges parsed at once, and this much
+// waiting to be. An exchange that doesn't fit is not observed (and logged) —
+// the relay handler never waits for the observer.
 var (
-	relaySlots   = make(chan struct{}, 8)
-	observeSlots = make(chan struct{}, 4)
+	observeWorkers          = 4
+	observeQueueLen         = 64
+	observeQueueBytes int64 = 256 << 20
 )
 
 // Hop-by-hop headers that must not be forwarded either way.
@@ -68,10 +84,17 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case relaySlots <- struct{}{}:
-		defer func() { <-relaySlots }()
 	case <-r.Context().Done():
 		return
 	}
+	held := true
+	release := func() {
+		if held {
+			held = false
+			<-relaySlots
+		}
+	}
+	defer release()
 
 	// Read one byte past the cap so an oversized body is refused rather than
 	// silently truncated and forwarded.
@@ -125,29 +148,13 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	upReq.Host = ""
 
-	// Redirects pass through to the client as they are: following them here
-	// would turn a redirected POST into a body-less GET.
-	client := &http.Client{
-		Timeout:       90 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(upReq)
+	resp, err := relayClient.Do(upReq)
 	if err != nil {
 		s.logger.Warn("relay: upstream unreachable", "path", path, "err", err)
 		http.Error(w, "upstream unreachable", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, relayBodyCap+1))
-	if err != nil {
-		http.Error(w, "upstream read failed", http.StatusBadGateway)
-		return
-	}
-	if int64(len(respBody)) > relayBodyCap {
-		s.logger.Warn("relay: upstream response over the cap", "path", path)
-		http.Error(w, "upstream response too large", http.StatusBadGateway)
-		return
-	}
 
 	header := w.Header()
 	for k, vs := range resp.Header {
@@ -159,23 +166,166 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBody)
 
+	// The response streams to the client as it arrives; the observer gets a
+	// copy on the side, and only of the exchanges it parses.
+	observed := resp.StatusCode == http.StatusOK && observesPath(path)
+	var tee *cappedCopy
+	if observed && parsesBodies(path) {
+		tee = &cappedCopy{}
+	}
+	respBytes, streamErr := streamRelay(w, resp.Body, tee)
 	s.logger.Info("relay", "path", path, "status", resp.StatusCode,
-		"reqBytes", len(reqBody), "respBytes", len(respBody))
+		"reqBytes", len(reqBody), "respBytes", respBytes)
+	if streamErr != nil {
+		s.logger.Warn("relay: stream cut short", "path", path, "err", streamErr)
+		// The status line is long gone; abort the connection so the client
+		// sees a failed transfer, not a complete-looking short body.
+		panic(http.ErrAbortHandler)
+	}
+	if !observed {
+		return
+	}
 
-	// Observation happens after the response is on the wire, off the hot
-	// path. Waiting for a free parse slot here (rather than inside the
-	// goroutine) is the backpressure that keeps buffered bodies bounded.
-	if resp.StatusCode == http.StatusOK {
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
+	// Observation is off the hot path and never holds the handler: the relay
+	// slot goes back first, and the hand-off does not wait.
+	release()
+	job := observeJob{userID: userID, path: path, respEncoding: resp.Header.Get("Content-Encoding")}
+	if tee != nil {
+		job.reqBody = reqBody
+		if tee.over {
+			s.logger.Warn("relay: response over the cap, not observed", "path", path, "respBytes", respBytes)
+		} else {
+			job.respBody = tee.buf.Bytes()
 		}
-		observeSlots <- struct{}{}
-		go func() {
-			defer func() { <-observeSlots }()
-			s.observeRelay(userID, path, reqBody, respBody, resp.Header.Get("Content-Encoding"))
-		}()
+	}
+	if !s.observe.offer(s, job) {
+		s.logger.Warn("relay: observer busy, exchange not observed", "path", path,
+			"reqBytes", len(job.reqBody), "respBytes", len(job.respBody))
+		// What the observer would have learned from the app's records is
+		// lost; what Pocket Casts now holds is not — poll for it.
+		s.triggerRelayPoll(userID)
+	}
+}
+
+// observesPath: the exchanges observeRelay acts on at all.
+func observesPath(path string) bool {
+	return parsesBodies(path) || strings.HasPrefix(path, "/sync/")
+}
+
+// parsesBodies: the exchanges whose bodies observeRelay parses.
+func parsesBodies(path string) bool {
+	switch path {
+	case "/user/sync/update", "/history/sync", "/user/podcast/episodes", "/sync/update_episode":
+		return true
+	}
+	return false
+}
+
+// cappedCopy keeps the observer's copy of a streamed response, up to
+// relayBodyCap; past that the copy is dropped (the stream itself goes on).
+type cappedCopy struct {
+	buf  bytes.Buffer
+	over bool
+}
+
+func (c *cappedCopy) add(p []byte) {
+	if c == nil || c.over {
+		return
+	}
+	if int64(c.buf.Len()+len(p)) > relayBodyCap {
+		c.over, c.buf = true, bytes.Buffer{}
+		return
+	}
+	c.buf.Write(p)
+}
+
+// streamRelay copies the upstream body to the client chunk by chunk, flushing
+// as it goes so the first bytes leave before the last arrive.
+func streamRelay(w http.ResponseWriter, body io.Reader, tee *cappedCopy) (int64, error) {
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return total, wErr
+			}
+			tee.add(buf[:n])
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+// observeJob is one relayed exchange waiting to be parsed.
+type observeJob struct {
+	userID       int64
+	path         string
+	reqBody      []byte
+	respBody     []byte
+	respEncoding string
+}
+
+func (j observeJob) size() int64 { return int64(len(j.reqBody) + len(j.respBody)) }
+
+// observeQueue hands exchanges to a few workers. Bounded in count and in
+// bytes; workers start on demand and exit when the queue is empty.
+type observeQueue struct {
+	once sync.Once
+	jobs chan observeJob
+
+	mu      sync.Mutex
+	workers int
+	bytes   int64
+}
+
+// offer queues a job without ever waiting; false means it did not fit.
+func (q *observeQueue) offer(s *Server, job observeJob) bool {
+	q.once.Do(func() { q.jobs = make(chan observeJob, observeQueueLen) })
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.bytes+job.size() > observeQueueBytes {
+		return false
+	}
+	select {
+	case q.jobs <- job:
+	default:
+		return false
+	}
+	q.bytes += job.size()
+	if q.workers < observeWorkers {
+		q.workers++
+		go q.work(s)
+	}
+	return true
+}
+
+func (q *observeQueue) work(s *Server) {
+	for {
+		q.mu.Lock()
+		var job observeJob
+		select {
+		case job = <-q.jobs:
+		default:
+			q.workers--
+			q.mu.Unlock()
+			return
+		}
+		q.mu.Unlock()
+		s.observeRelay(job.userID, job.path, job.reqBody, job.respBody, job.respEncoding)
+		q.mu.Lock()
+		q.bytes -= job.size()
+		q.mu.Unlock()
 	}
 }
 
@@ -225,8 +375,10 @@ func (s *Server) observeRelay(userID int64, path string, reqBody, respBody []byt
 		// here the moment the app syncs, before any poll.
 		reqSync, reqErr := pc.ParseSyncRequestRecords(reqBody)
 		if reqErr == nil {
-			s.feedReplica(userID, "relay-req", reqSync)
 			s.observeAppRecords(userID, reqSync.Episodes)
+			if err := s.store.UpsertReplicaRecords(userID, "relay-req", reqSync.Others); err != nil {
+				s.logger.Warn("relay: replica records", "source", "relay-req", "err", err)
+			}
 		}
 		respSync, respErr := pc.ParseProgressResponseExported(respBody)
 		if respErr == nil {
@@ -258,9 +410,6 @@ func (s *Server) observeRelay(userID int64, path string, reqBody, respBody []byt
 		// The app's immediate position sync for the playing episode — the
 		// hottest signal there is.
 		if episode, err := pc.ParseUpdateEpisodeRequest(reqBody); err == nil && episode.EpisodeUUID != "" {
-			if err := s.store.UpsertReplicaEpisodes(userID, "relay-req", []pc.EpisodeProgress{episode}); err != nil {
-				s.logger.Warn("relay: update_episode", "err", err)
-			}
 			s.observeAppRecords(userID, []pc.EpisodeProgress{episode})
 		}
 		s.triggerRelayPoll(userID)
@@ -275,7 +424,7 @@ func (s *Server) observeRelay(userID int64, path string, reqBody, respBody []byt
 }
 
 // triggerRelayPoll runs the watcher for this user with a leading AND a
-// trailing edge: poll immediately on the first sync of a session (fast hooks
+// trailing edge (shared with the nudge, see handleNudge): poll immediately on the first sync of a session (fast hooks
 // for single-action syncs), then once more after the session goes quiet — a
 // sync session is several requests over seconds, and polling only at its
 // START races the batches that carry the actual changes (seen live
@@ -342,13 +491,22 @@ func (s *Server) runRelayPoll(userID int64) {
 }
 
 // observeAppRecords hands the app's outgoing episode records to the watcher,
-// which catches actions whose client stamps a poll would never return.
+// which catches actions whose client stamps a poll would never return, and
+// merges them into the replica in the same transaction.
 func (s *Server) observeAppRecords(userID int64, episodes []pc.EpisodeProgress) {
-	if s.progress == nil || len(episodes) == 0 {
+	if len(episodes) == 0 {
 		return
 	}
-	if err := s.progress.ObserveAppRecords(userID, episodes); err != nil {
+	if s.progress != nil {
+		err := s.progress.ObserveAppRecords(userID, episodes)
+		if err == nil {
+			return
+		}
 		s.logger.Warn("relay: app records", "err", err)
+	}
+	// No watcher, or its commit failed: the replica still gets the records.
+	if err := s.store.UpsertReplicaEpisodes(userID, "relay-req", episodes); err != nil {
+		s.logger.Warn("relay: replica episodes", "source", "relay-req", "err", err)
 	}
 }
 

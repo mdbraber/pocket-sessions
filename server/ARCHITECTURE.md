@@ -155,10 +155,17 @@ one poll immediately, one 6s after the session's last request (a sync
 session is many requests; polling only at its start races the batches that
 matter).
 
-*Limits:* at most 8 exchanges are relayed and 4 parsed at once (each may
-buffer up to 64MB per direction); a request body over 64MB is refused with
-413 rather than truncated. Upstream redirects pass through to the client, and
-cookies and client-address headers are not forwarded.
+*Streaming and limits:* the response streams to the client as it arrives
+from PC; the observer gets a copy on the side, only for the endpoints it
+parses and only up to 64MB (a larger response still passes through, it is
+just not observed). At most 8 exchanges are relayed at once; a request body
+over 64MB is refused with 413 rather than truncated. Observation never holds
+a request: the handler gives its slot back and hands the exchange to a
+bounded queue (4 workers, 64 exchanges or 256MB waiting) without waiting —
+when the queue is full the exchange is not observed, `relay: observer busy`
+is logged, and a poll is triggered instead. Upstream redirects pass through
+to the client, and cookies and client-address headers are not forwarded. All
+calls to PC, relayed or PCS's own, share one connection pool (`pc.Transport`).
 
 ### The replica
 
@@ -180,9 +187,14 @@ watcher's polls and relay observation keep it current.
 ### The watcher
 
 Polls `/user/sync/update` as a sync device, diffs against the baseline,
-and queues hook events on material change. Polls for one user never overlap:
-the ticker, nudge- and relay-triggered polls and playback write-through share
-a per-user lock, and the cursor only moves forward. Two hard-won subtleties: polls re-fetch a
+and queues hook events on material change. Polls for one user never overlap,
+and the cursor only moves forward. The per-user baseline lock (shared with
+relay observation and playback write-through) is held only for the local
+diff-and-commit, never across a request to PC: a poll fetches first and diffs
+afterwards, and leaves out any episode that the app's upload or a
+write-through touched while its fetch was in the air (the cursor then stays
+put, so the next poll fetches it again). The nudge's poll goes through the
+same leading + trailing debounce as the relay's. Two hard-won subtleties: polls re-fetch a
 **10-minute overlap window** behind the cursor (sync records carry
 *client-side* action timestamps, so a fresh cursor can permanently skip an
 action taken minutes before the app synced — the baseline diff makes the
@@ -291,6 +303,7 @@ device token) unless noted.
 | `GET /api/v1/replica/history` | the accumulated listening ledger (`?limit=`) |
 | `ANY /pcapi/<pc-path>` | the relay (gate: `X-PCS-Proxy-Token`) |
 | `POST /session/v1/nudge` | "I just synced" — triggers mirror refresh + poll |
+| `GET /session/v1/changes?since=N` | session deltas; optional `&wait=<seconds>` (capped at 30) holds the request until something changes — a long poll, woken in memory by the write or nudge that caused it. Optional `&nudge=<seq>` names the nudge the client last saw. Without `wait` it answers at once |
 | `GET/POST /session/v1/*`, `/api/v1/up-next`, `/api/v1/history`, `/api/v1/podcasts` | session sync + PC mirror (pre-existing; see README) |
 
 ## 8. Configuration reference
@@ -349,7 +362,8 @@ curl -H "Authorization: Bearer $PCS_TOKEN" \
 
 Log lines that matter: `relay observe sync` (per-sync parse outcomes —
 `respErr=true` or all-zero counts means the encoding contract broke),
-`progress changes` + `hook ran` (the delivery chain), `hook queue: delivery
+`relay: observer busy` (an exchange was not observed because the queue was
+full), `progress changes` + `hook ran` (the delivery chain), `hook queue: delivery
 failed, will retry` / `giving up` (a receiver is down), `bulk burst` (kept vs
 suppressed), `playback write-through` (reverse direction), `relay:
 unauthorized` (a client without the proxy token).

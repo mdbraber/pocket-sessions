@@ -23,6 +23,12 @@ const (
 	alertFreshnessWindow = 7 * 24 * time.Hour // never alert for back-catalog episodes
 )
 
+// Overridable for tests.
+var (
+	fetchPodcasts         = pc.FetchPodcasts
+	fetchCatalogIfChanged = pc.FetchCatalogIfChanged
+)
+
 // Run polls until ctx ends. notifyMode: "synced" (per-podcast toggle), "all",
 // or "off" (silent wakes only).
 func Run(ctx context.Context, st *store.Store, pusher push.Pusher, logger *slog.Logger, interval time.Duration, notifyMode string) {
@@ -58,7 +64,7 @@ func cycleUser(ctx context.Context, st *store.Store, pusher push.Pusher, logger 
 		return err
 	}
 
-	list, err := pc.FetchPodcasts(ctx, link.AccessToken)
+	list, err := fetchPodcasts(ctx, link.AccessToken)
 	if err != nil && link.RefreshToken != "" {
 		// Access token expired — renew on the lineage's own scope and retry once.
 		exchange, exErr := pc.ExchangeRefreshToken(ctx, link.RefreshToken, link.Scope)
@@ -70,13 +76,16 @@ func cycleUser(ctx context.Context, st *store.Store, pusher push.Pusher, logger 
 			link.RefreshToken = exchange.RefreshToken
 		}
 		_ = st.SetPCLink(userID, link)
-		list, err = pc.FetchPodcasts(ctx, link.AccessToken)
+		list, err = fetchPodcasts(ctx, link.AccessToken)
 	}
 	if err != nil {
 		return err
 	}
 
-	seenEpisodes, seededPodcasts, err := st.SeenEpisodes(userID)
+	// What each podcast's catalog looked like when it was last processed in
+	// full: an unchanged one is skipped — no parse, no ledger lookups, no
+	// enclosure rewrite.
+	catalogStates, err := st.CatalogStates(userID)
 	if err != nil {
 		return err
 	}
@@ -93,50 +102,72 @@ func cycleUser(ctx context.Context, st *store.Store, pusher push.Pusher, logger 
 		fresh   []pc.CatalogEpisode // unseen, newest feed entries
 		seeded  bool                // first sight of this podcast: seed silently
 		title   string
+		state   store.CatalogState // remembered once this catalog is fully processed
+		entries []store.EpisodeEnclosure
 	}
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var results []feedResult
-	// The catalogs fetched here also refresh the enclosure index — the map
-	// from media URL to episode that playback reports, the bulk-burst
-	// exemption and replay all depend on. Building it only on a lookup miss
-	// left new feed episodes out of it until something happened to miss.
-	enclosures := map[string][]store.EpisodeEnclosure{}
+	newStates := map[string]store.CatalogState{}
 	for _, podcast := range list.Podcasts {
 		wg.Add(1)
 		go func(podcast pc.Podcast) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			catalog, err := pc.FetchCatalog(ctx, podcast.UUID)
+			known := catalogStates[podcast.UUID]
+			catalog, validators, changed, err := fetchCatalogIfChanged(ctx, podcast.UUID,
+				pc.CatalogValidators{ETag: known.ETag, LastModified: known.LastModified, BodyHash: known.BodyHash})
 			if err != nil {
 				logger.Warn("watcher: catalog", "uuid", podcast.UUID, "err", err)
 				return
 			}
-			entries := make([]store.EpisodeEnclosure, 0, len(catalog.Episodes))
-			for _, ep := range catalog.Episodes {
-				entries = append(entries, store.EpisodeEnclosure{EpisodeUUID: ep.UUID, PodcastUUID: podcast.UUID, URL: ep.URL})
+			state := store.CatalogState{ETag: validators.ETag, LastModified: validators.LastModified, BodyHash: validators.BodyHash}
+			if !changed {
+				if state != known { // same document under fresh validators
+					mu.Lock()
+					newStates[podcast.UUID] = state
+					mu.Unlock()
+				}
+				return
 			}
-			mu.Lock()
-			enclosures[podcast.UUID] = entries
-			mu.Unlock()
-			res := feedResult{podcast: podcast, seeded: !seededPodcasts[podcast.UUID], title: catalog.Title}
+			res := feedResult{podcast: podcast, title: catalog.Title, state: state}
+			uuids := make([]string, 0, len(catalog.Episodes))
+			res.entries = make([]store.EpisodeEnclosure, 0, len(catalog.Episodes))
+			for _, ep := range catalog.Episodes {
+				uuids = append(uuids, ep.UUID)
+				res.entries = append(res.entries, store.EpisodeEnclosure{EpisodeUUID: ep.UUID, PodcastUUID: podcast.UUID, URL: ep.URL})
+			}
+			seenEpisodes, seeded, err := st.SeenEpisodes(userID, podcast.UUID, uuids)
+			if err != nil {
+				logger.Warn("watcher: seen ledger", "uuid", podcast.UUID, "err", err)
+				return
+			}
+			res.seeded = !seeded
 			for _, ep := range catalog.Episodes {
 				if !seenEpisodes[ep.UUID] {
 					res.fresh = append(res.fresh, ep)
 				}
 			}
-			if len(res.fresh) > 0 {
-				mu.Lock()
-				results = append(results, res)
-				mu.Unlock()
-			}
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
 		}(podcast)
 	}
 	wg.Wait()
+	// The catalogs fetched here also refresh the enclosure index — the map
+	// from media URL to episode that playback reports, the bulk-burst
+	// exemption and replay all depend on. Building it only on a lookup miss
+	// left new feed episodes out of it until something happened to miss.
+	enclosures := map[string][]store.EpisodeEnclosure{}
+	for _, res := range results {
+		enclosures[res.podcast.UUID] = res.entries
+	}
+	enclosuresSaved := true
 	if err := st.SaveEpisodeEnclosures(userID, enclosures); err != nil {
 		logger.Warn("watcher: enclosure index", "err", err)
+		enclosuresSaved = false
 	}
 
 	var alerts []push.EpisodeAlert
@@ -149,9 +180,16 @@ func cycleUser(ctx context.Context, st *store.Store, pusher push.Pusher, logger 
 		for _, ep := range res.fresh {
 			uuids = append(uuids, ep.UUID)
 		}
-		if err := st.MarkEpisodesSeen(userID, res.podcast.UUID, uuids); err != nil {
-			logger.Warn("watcher: mark seen", "err", err)
-			continue // do NOT alert what we couldn't record — it would repeat forever
+		if len(uuids) > 0 {
+			if err := st.MarkEpisodesSeen(userID, res.podcast.UUID, uuids); err != nil {
+				logger.Warn("watcher: mark seen", "err", err)
+				continue // do NOT alert what we couldn't record — it would repeat forever
+			}
+		}
+		// Only now is this catalog done with: remembering it any earlier
+		// would skip it next cycle with its episodes unrecorded or unindexed.
+		if enclosuresSaved {
+			newStates[res.podcast.UUID] = res.state
 		}
 		if res.seeded {
 			continue // first sight of this podcast: current episodes are old news
@@ -187,6 +225,10 @@ func cycleUser(ctx context.Context, st *store.Store, pusher push.Pusher, logger 
 			})
 			count++
 		}
+	}
+
+	if err := st.SaveCatalogStates(userID, newStates); err != nil {
+		logger.Warn("watcher: catalog state", "err", err)
 	}
 
 	if newCount == 0 && len(alerts) == 0 {

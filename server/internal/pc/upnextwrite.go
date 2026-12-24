@@ -81,7 +81,7 @@ func ReplaceUpNext(ctx context.Context, accessToken, deviceID string, episodes [
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return UpNext{}, err
@@ -129,7 +129,7 @@ func ChangeUpNext(ctx context.Context, accessToken, deviceID string, action Queu
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return UpNext{}, err

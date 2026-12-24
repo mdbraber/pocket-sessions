@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+
 	"github.com/mdbraber/pocket-sessions-server/internal/pc"
 )
 
@@ -27,69 +29,58 @@ func (s *Store) UpsertReplicaEpisodes(userID int64, source string, episodes []pc
 		return err
 	}
 	defer tx.Rollback()
+	if err := upsertReplicaEpisodes(tx, userID, source, episodes); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// One statement per episode: the field-wise merge the package comment
+// describes is done by SQLite against the row it is about to replace, rather
+// than by a SELECT, a merge in Go and a write. Parameters: 1 user, 2 uuid,
+// 3 podcast, 4 playedUpTo, 5 hasPlayedUpTo, 6 status, 7 duration, 8 archived,
+// 9 starred (-1 = not carried), 10 raw, 11 source, 12 raw cap.
+const upsertReplicaEpisodeSQL = `
+INSERT INTO pc_replica (user_id, kind, uuid, podcast_uuid, played_up_to, playing_status, duration, archived, starred, raw, source, updated_at)
+VALUES (?1, 'episode', ?2, ?3, ?4, ?6, ?7, MAX(?8, 0), MAX(?9, 0), ?10, ?11, datetime('now'))
+ON CONFLICT(user_id, kind, uuid) DO UPDATE SET
+  podcast_uuid = CASE WHEN ?3 != '' THEN ?3 ELSE pc_replica.podcast_uuid END,
+  played_up_to = CASE WHEN ?5 OR ?4 != 0 THEN ?4 ELSE pc_replica.played_up_to END,
+  playing_status = CASE WHEN ?6 != 0 THEN ?6 ELSE pc_replica.playing_status END,
+  duration = CASE WHEN ?7 != 0 THEN ?7 ELSE pc_replica.duration END,
+  archived = CASE WHEN ?8 < 0 THEN pc_replica.archived ELSE ?8 END,
+  starred = CASE WHEN ?9 < 0 THEN pc_replica.starred ELSE ?9 END,
+  raw = CASE
+    WHEN length(?10) = 0 THEN pc_replica.raw
+    WHEN length(pc_replica.raw) + length(?10) <= ?12 THEN CAST(pc_replica.raw || ?10 AS BLOB)
+    ELSE ?10 END,
+  source = ?11, updated_at = excluded.updated_at`
+
+func upsertReplicaEpisodes(tx *sql.Tx, userID int64, source string, episodes []pc.EpisodeProgress) error {
+	if len(episodes) == 0 {
+		return nil
+	}
+	stmt, err := tx.Prepare(upsertReplicaEpisodeSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 	for _, e := range episodes {
 		if e.EpisodeUUID == "" {
 			continue
 		}
-		var (
-			playedUpTo, status, duration, archived, starred int64
-			raw                                             []byte
-		)
-		err := tx.QueryRow(`
-SELECT played_up_to, playing_status, duration, archived, starred, raw
-FROM pc_replica WHERE user_id = ? AND kind = 'episode' AND uuid = ?`,
-			userID, e.EpisodeUUID).Scan(&playedUpTo, &status, &duration, &archived, &starred, &raw)
-		known := err == nil
-
-		merged := func(incoming, previous int64) int64 {
-			if incoming == 0 {
-				return previous
-			}
-			return incoming
-		}
-		presence := func(incoming, previous int64) int64 {
-			if incoming < 0 {
-				return previous
-			}
-			return incoming
-		}
-		if e.HasPlayedUpTo {
-			playedUpTo = e.PlayedUpTo
-		} else {
-			playedUpTo = merged(e.PlayedUpTo, playedUpTo)
-		}
-		status = merged(e.PlayingStatus, status)
-		duration = merged(e.Duration, duration)
-		archived = presence(e.Archived, archived)
-		starred = presence(e.Starred, starred)
-
-		switch {
-		case len(e.Raw) == 0:
-			// Column-only update (e.g. the flat per-podcast sweep) — keep
-			// whatever SyncUserEpisode bytes we already hold.
-		case known && len(raw)+len(e.Raw) <= rawMergeCap:
-			raw = append(raw, e.Raw...)
-		default:
-			raw = e.Raw
-		}
+		// A record without bytes is a column-only update (e.g. the flat
+		// per-podcast sweep) and keeps whatever SyncUserEpisode bytes we hold.
+		raw := e.Raw
 		if raw == nil {
 			raw = []byte{}
 		}
-
-		podcastUUID := e.PodcastUUID
-		if _, err := tx.Exec(`
-INSERT INTO pc_replica (user_id, kind, uuid, podcast_uuid, played_up_to, playing_status, duration, archived, starred, raw, source, updated_at)
-VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-ON CONFLICT(user_id, kind, uuid) DO UPDATE SET
-  podcast_uuid = CASE WHEN excluded.podcast_uuid != '' THEN excluded.podcast_uuid ELSE pc_replica.podcast_uuid END,
-  played_up_to = excluded.played_up_to, playing_status = excluded.playing_status,
-  duration = excluded.duration, archived = excluded.archived, starred = excluded.starred,
-  raw = excluded.raw, source = excluded.source, updated_at = excluded.updated_at`,
-			userID, e.EpisodeUUID, podcastUUID, playedUpTo, status, duration, archived, starred, raw, source); err != nil {
+		if _, err := stmt.Exec(userID, e.EpisodeUUID, e.PodcastUUID, e.PlayedUpTo, e.HasPlayedUpTo,
+			e.PlayingStatus, e.Duration, e.Archived, e.Starred, raw, source, rawMergeCap); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpsertReplicaRecords stores non-episode sync records (podcast, playlist,
@@ -104,20 +95,34 @@ func (s *Store) UpsertReplicaRecords(userID int64, source string, records []pc.R
 		return err
 	}
 	defer tx.Rollback()
+	if err := upsertReplicaRecords(tx, userID, source, records); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertReplicaRecords(tx *sql.Tx, userID int64, source string, records []pc.RawRecord) error {
 	for _, r := range records {
 		if r.UUID == "" || r.Kind == "" {
 			continue
 		}
+		raw := r.Raw
+		if raw == nil {
+			raw = []byte{}
+		}
+		// A record PC sends again unchanged (every sync repeats a few) is
+		// not rewritten.
 		if _, err := tx.Exec(`
 INSERT INTO pc_replica (user_id, kind, uuid, raw, source, updated_at)
 VALUES (?, ?, ?, ?, ?, datetime('now'))
 ON CONFLICT(user_id, kind, uuid) DO UPDATE SET
-  raw = excluded.raw, source = excluded.source, updated_at = excluded.updated_at`,
-			userID, r.Kind, r.UUID, r.Raw, source); err != nil {
+  raw = excluded.raw, source = excluded.source, updated_at = excluded.updated_at
+WHERE excluded.raw != pc_replica.raw`,
+			userID, r.Kind, r.UUID, raw, source); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpsertHistoryLedger accumulates listening-history entries, so the ledger
@@ -169,7 +174,7 @@ type ReplicaStatus struct {
 
 func (s *Store) ReplicaStatus(userID int64) (ReplicaStatus, error) {
 	var st ReplicaStatus
-	row := s.db.QueryRow(`
+	row := s.rdb.QueryRow(`
 SELECT
   COUNT(*) FILTER (WHERE kind = 'episode'),
   COUNT(*) FILTER (WHERE kind = 'episode' AND playing_status = 3),
@@ -179,7 +184,7 @@ FROM pc_replica WHERE user_id = ?`, userID)
 	if err := row.Scan(&st.Episodes, &st.Played, &st.Archived, &st.OtherRecords); err != nil {
 		return st, err
 	}
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM pc_history_ledger WHERE user_id = ?`, userID).Scan(&st.LedgerEntries)
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM pc_history_ledger WHERE user_id = ?`, userID).Scan(&st.LedgerEntries)
 	return st, err
 }
 
@@ -196,7 +201,7 @@ func (s *Store) HistoryLedger(userID int64, limit int) ([]LedgerEntry, error) {
 	if limit <= 0 || limit > 10000 {
 		limit = 1000
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.rdb.Query(`
 SELECT episode_uuid, podcast_uuid, title, url, modified_at
 FROM pc_history_ledger WHERE user_id = ? ORDER BY modified_at DESC LIMIT ?`, userID, limit)
 	if err != nil {
@@ -217,7 +222,7 @@ FROM pc_history_ledger WHERE user_id = ? ORDER BY modified_at DESC LIMIT ?`, use
 // ReplicaPodcastUUIDs returns every podcast uuid the replica knows about —
 // the sweep list for deep-history seeding.
 func (s *Store) ReplicaPodcastUUIDs(userID int64) ([]string, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.rdb.Query(`
 SELECT DISTINCT podcast_uuid FROM pc_replica WHERE user_id = ? AND podcast_uuid != ''
 UNION SELECT DISTINCT podcast_uuid FROM pc_history_ledger WHERE user_id = ? AND podcast_uuid != ''`,
 		userID, userID)
@@ -239,6 +244,6 @@ UNION SELECT DISTINCT podcast_uuid FROM pc_history_ledger WHERE user_id = ? AND 
 // ReplicaEpisode returns one replica episode row (test/inspection helper).
 func (s *Store) ReplicaEpisode(userID int64, uuid string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM pc_replica WHERE user_id = ? AND kind = 'episode' AND uuid = ?`, userID, uuid).Scan(&n)
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM pc_replica WHERE user_id = ? AND kind = 'episode' AND uuid = ?`, userID, uuid).Scan(&n)
 	return n > 0, err
 }

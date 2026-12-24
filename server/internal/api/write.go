@@ -57,7 +57,7 @@ func (s *Server) handleUpNextChange(w http.ResponseWriter, r *http.Request, user
 
 	// Always write against a FRESH read: PC ignores changes carrying a stale
 	// serverModified, and the mirror may be minutes old.
-	current, err := pc.FetchUpNext(r.Context(), link.AccessToken, "pcs-server")
+	current, err := fetchUpNext(r.Context(), link.AccessToken, "pcs-server")
 	if err != nil && link.RefreshToken != "" {
 		if exchange, exErr := pc.ExchangeRefreshToken(r.Context(), link.RefreshToken, link.Scope); exErr == nil {
 			link.AccessToken = exchange.AccessToken
@@ -65,7 +65,7 @@ func (s *Server) handleUpNextChange(w http.ResponseWriter, r *http.Request, user
 				link.RefreshToken = exchange.RefreshToken
 			}
 			_ = s.store.SetPCLink(userID, link)
-			current, err = pc.FetchUpNext(r.Context(), link.AccessToken, "pcs-server")
+			current, err = fetchUpNext(r.Context(), link.AccessToken, "pcs-server")
 		}
 	}
 	if err != nil {
@@ -94,7 +94,7 @@ func (s *Server) handleUpNextChange(w http.ResponseWriter, r *http.Request, user
 		}
 		upNext, err = pc.ReplaceUpNext(r.Context(), link.AccessToken, "pcs-server", ordered, current.ServerModified)
 	} else {
-		upNext, err = pc.ChangeUpNext(r.Context(), link.AccessToken, "pcs-server", action, in.EpisodeUUID, in.Title, in.PodcastUUID, current.ServerModified)
+		upNext, err = changeUpNext(r.Context(), link.AccessToken, "pcs-server", action, in.EpisodeUUID, in.Title, in.PodcastUUID, current.ServerModified)
 	}
 	if err != nil {
 		s.logger.Error("up next write-through", "action", in.Action, "err", err)
@@ -106,9 +106,19 @@ func (s *Server) handleUpNextChange(w http.ResponseWriter, r *http.Request, user
 		s.logger.Warn("mirror save after write", "err", err)
 	}
 	// Tell the user's devices something changed upstream so they re-sync with PC.
-	changes, cErr := s.store.ChangesSince(userID, 0)
-	if cErr == nil {
-		s.fanOut(userID, changes.Cursor, r.Header.Get("X-Device-Id"))
+	// The nudge has to advance first: a device refreshes its Pocket Casts data
+	// on a push only when it does (the cursor alone says nothing moved on PC).
+	// It names the writing device, so that one does not react to its own write.
+	originDevice := r.Header.Get("X-Device-Id")
+	if err := s.store.BumpNudge(userID, originDevice); err != nil {
+		s.logger.Warn("nudge bump after queue write", "err", err)
+	}
+	s.changes.wake(userID)
+	if cursor, cErr := s.store.Cursor(userID); cErr == nil {
+		s.fanOut(userID, cursor, originDevice)
 	}
 	writeJSON(w, upNext)
 }
+
+// Overridable for tests.
+var changeUpNext = pc.ChangeUpNext

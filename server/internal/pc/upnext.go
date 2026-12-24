@@ -43,7 +43,7 @@ func FetchUpNext(ctx context.Context, accessToken, deviceID string) (UpNext, err
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return UpNext{}, err

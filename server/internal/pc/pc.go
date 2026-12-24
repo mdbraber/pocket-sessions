@@ -18,6 +18,19 @@ import (
 
 const apiBase = "https://api.pocketcasts.com"
 
+// Transport carries every call to Pocket Casts — this package's and the
+// relay's. One pool of its own, kept warm for longer than the default 90s:
+// the app syncs every few minutes, and each sync used to start with a fresh
+// TLS handshake to PC.
+var Transport = newTransport()
+
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = 10 * time.Minute
+	t.MaxIdleConnsPerHost = 16
+	return t
+}
+
 type TokenExchange struct {
 	Email        string
 	AccessToken  string
@@ -148,7 +161,7 @@ func ValidateAccessToken(ctx context.Context, accessToken string) error {
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "Pocket Casts")
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

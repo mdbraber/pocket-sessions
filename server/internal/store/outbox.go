@@ -48,7 +48,7 @@ func (s *Store) EnqueueHookEvents(userID int64, events []OutboxEvent) error {
 // dispatcher needs the not-yet-due ones too, to hold back later events for
 // the same episode and keep per-episode order.
 func (s *Store) PendingHookEvents(limit int) ([]OutboxEvent, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.rdb.Query(`
 SELECT id, user_id, episode_uuid, payload, attempts, next_attempt_at
 FROM hook_outbox ORDER BY id LIMIT ?`, limit)
 	if err != nil {

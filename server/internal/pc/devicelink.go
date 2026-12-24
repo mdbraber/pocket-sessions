@@ -125,7 +125,7 @@ func postProto(ctx context.Context, path string, body []byte, accessToken string
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 20 * time.Second, Transport: Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
