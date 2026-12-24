@@ -840,8 +840,10 @@ class PlaylistDetailViewModel: ObservableObject {
                 results.append(item)
             }
 
-            let mapEpisodes = Dictionary(uniqueKeysWithValues: episodes.enumerated().map { ($1.episode.uuid, $0) })
-            let mapPodcasts = Dictionary(uniqueKeysWithValues: episodes.enumerated().map { ($1.episode.podcastUuid, $0) })
+            // First position wins: a list can hold the same episode (or podcast) twice, and
+            // `uniqueKeysWithValues` traps on a duplicate key.
+            let mapEpisodes = Dictionary(episodes.enumerated().map { ($1.episode.uuid, $0) }, uniquingKeysWith: { first, _ in first })
+            let mapPodcasts = Dictionary(episodes.enumerated().map { ($1.episode.podcastUuid, $0) }, uniquingKeysWith: { first, _ in first })
 
             return results.sorted { lhs, rhs in
                 let lhsIndex = (mapEpisodes[lhs.id] ?? mapPodcasts[lhs.id]) ?? Int.max
