@@ -1,0 +1,215 @@
+---
+import Base from "../layouts/Base.astro";
+import Phone from "../components/Phone.astro";
+import queue from "../assets/screens/queue.png";
+import inbox from "../assets/screens/inbox.png";
+import swipe from "../assets/screens/inbox-swipe.png";
+import lineup from "../assets/screens/session-lineup.png";
+import presetPicker from "../assets/screens/preset-picker.png";
+import { repo, upstream } from "../site";
+---
+
+<Base
+  title="Pocket Sessions · an Inbox and sessions for Pocket Casts on iPhone"
+  description="Pocket Sessions is an independent fork of the open-source Pocket Casts iOS app. It adds an Inbox for new episodes, sessions that play beside Up Next, and saved filters."
+>
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <p class="kicker">An independent fork of the open-source Pocket Casts iOS app</p>
+        <h1>Sort new episodes once. Play them in sessions.</h1>
+        <p class="lead">
+          Pocket Sessions adds three things to Pocket Casts on iPhone: an Inbox where new episodes wait for a decision,
+          sessions that play beside Up Next without changing it, and saved filters for episode lists.
+        </p>
+        <div class="actions">
+          <a class="btn primary" href="/sessions/">How sessions work</a>
+          <a class="btn" href="/install/">Install</a>
+        </div>
+        <p class="fine">
+          Not affiliated with Pocket Casts or Automattic. You use it with your own Pocket Casts account, and you build
+          it yourself from <a href={repo}>the source code</a>.
+        </p>
+      </div>
+      <div class="shots two">
+        <Phone src={inbox} alt="The Inbox tab with new episodes waiting" eager />
+        <Phone src={queue} alt="The Queue tab with Up Next and sessions" eager />
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="different">
+    <div class="wrap">
+      <h2>What is different from Pocket Casts</h2>
+      <p class="sub">
+        Everything Pocket Casts does is still there. These are the parts that work differently.
+      </p>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col"></th><th scope="col">Pocket Casts</th><th scope="col">Pocket Sessions</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">New episodes</th>
+              <td>Appear in each podcast's list.</td>
+              <td>Also arrive in the <strong>Inbox</strong>, a tab of its own, and stay there until you play, archive or clear them.</td>
+            </tr>
+            <tr>
+              <th scope="row">What plays next</th>
+              <td>One queue: Up Next.</td>
+              <td>Up Next, plus a <strong>session</strong> for each podcast and playlist. Playing a session leaves Up Next as it is.</td>
+            </tr>
+            <tr>
+              <th scope="row">Tabs</th>
+              <td>Podcasts, Playlists, Discover, Up Next, Profile.</td>
+              <td>Inbox, Podcasts, Playlists, <strong>Queue</strong>, Profile. Discover is on the Profile tab.</td>
+            </tr>
+            <tr>
+              <th scope="row">Filtering a list</th>
+              <td>Options set on each list.</td>
+              <td><strong>Filter presets</strong>: named filters you make once and pick on any episode list.</td>
+            </tr>
+            <tr>
+              <th scope="row">Sync</th>
+              <td>Your Pocket Casts account.</td>
+              <td>The same account, plus iCloud or your own server for the data only this app has.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="inbox">
+    <div class="wrap split">
+      <div class="text">
+        <h2>An Inbox for new episodes</h2>
+        <p>
+          New episodes of the podcasts you follow land in the Inbox. For each one you decide: play it, add it to a
+          session or Up Next, archive it, or clear it. What is left in the Inbox is what you have not looked at yet.
+        </p>
+        <ul class="list">
+          <li>The dot next to an episode, anywhere in the app, means it is still in the Inbox.</li>
+          <li>Episodes you added to a session stay visible, marked <em>In Session</em>.</li>
+          <li>A decision made on one device holds on the others.</li>
+        </ul>
+        <a class="more" href="/inbox/">How the Inbox works</a>
+      </div>
+      <div class="shots">
+        <Phone src={swipe} alt="An Inbox row swiped to the right, showing the Add to Session and Add to buttons" caption="Swipe right to add an episode to a session" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="sessions">
+    <div class="wrap split flip">
+      <div class="text">
+        <h2>Sessions play beside Up Next</h2>
+        <p>
+          A session is a lineup of episodes: one for each podcast you follow, one for each smart playlist, and every
+          manual playlist is one. You start a session when you want that kind of listening, and Up Next waits.
+        </p>
+        <ul class="list">
+          <li>Starting a session does not change Up Next. The episode you interrupted stays at the top.</li>
+          <li>When a session runs out, playback returns to Up Next.</li>
+          <li><em>After this episode</em> lets you choose, per episode, where playback goes next.</li>
+        </ul>
+        <a class="more" href="/sessions/">How sessions work</a>
+      </div>
+      <div class="shots">
+        <Phone src={lineup} alt="A session's lineup in the Queue tab" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="presets">
+    <div class="wrap split">
+      <div class="text">
+        <h2>Filter presets</h2>
+        <p>
+          A preset is a named filter with its own sort order and grouping: for example unplayed episodes under 30
+          minutes that are not in a session yet. Make it once, then pick it on an episode list.
+        </p>
+        <ul class="list">
+          <li>Six presets to start with, such as In Inbox, In Progress and Not in Session.</li>
+          <li>Presets sync between your devices.</li>
+        </ul>
+        <a class="more" href="/inbox/#presets">What a preset can filter on</a>
+      </div>
+      <div class="shots">
+        <Phone src={presetPicker} alt="The Filters menu on an episode list" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="more">
+    <div class="wrap">
+      <h2>Also changed</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Swipes</h3>
+          <p>Swipe an episode to the right to add it to a session, Up Next or a playlist. Swipe it to the left to archive it, clear it from the Inbox or remove it from a session.</p>
+        </div>
+        <div class="card">
+          <h3>CarPlay</h3>
+          <p>Up Next and your sessions are on one tab, with what is playing first. A button on Now Playing switches between them.</p>
+        </div>
+        <div class="card">
+          <h3>Badges</h3>
+          <p>Podcasts and playlists can show how many of their episodes are in the Inbox or in a session. The app icon can show the Inbox count.</p>
+        </div>
+        <div class="card">
+          <h3>Playlist folders</h3>
+          <p>Group playlists in folders. A podcast's page has a Playlists tab that lists the playlists holding its episodes.</p>
+        </div>
+        <div class="card">
+          <h3>Video chapters and captions</h3>
+          <p>The video player shows the chapter title with previous and next, and has a captions menu. An episode's page lists its chapters before you play it.</p>
+        </div>
+        <div class="card">
+          <h3>Pocket Casts links</h3>
+          <p>Pocket Casts web links open in this app: from Safari, once you turn on the Safari extension, and from the Share sheet.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="sync">
+    <div class="wrap">
+      <h2>Your account, and nothing extra to Pocket Casts</h2>
+      <p class="sub">
+        Podcasts, progress, playlists and Up Next sync through your Pocket Casts account as before. Session settings,
+        filter presets and the record of what you have seen sync through iCloud, or through a server you run.
+      </p>
+      <a class="more" href="/sync/">What syncs where</a>
+    </div>
+  </section>
+
+  <section class="band alt" id="about">
+    <div class="wrap">
+      <h2>About this project</h2>
+      <div class="cards two">
+        <div class="card">
+          <h3>A fork, not a Pocket Casts product</h3>
+          <p>
+            Pocket Casts for iOS is open source under the Mozilla Public License 2.0. Pocket Sessions is a fork of
+            <a href={upstream}>that code</a> with the changes described here, under the same licence.
+          </p>
+          <p>
+            It has no other connection to Pocket Casts or Automattic. They did not make it, do not endorse it and do
+            not support it.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Built by one person, for personal use</h3>
+          <p>
+            It is not in the App Store. To use it you build it with Xcode and install it on your own iPhone. On the
+            Home Screen it is still called Pocket Casts.
+          </p>
+          <a class="more" href="/install/">How to install it</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</Base>

@@ -1,0 +1,113 @@
+---
+import Base from "../layouts/Base.astro";
+import { repo, upstream } from "../site";
+---
+
+<Base
+  title="Install · Pocket Sessions"
+  description="Pocket Sessions is not in the App Store. You build it from source with Xcode and install it on your own iPhone."
+>
+  <section class="page-head">
+    <div class="wrap">
+      <p class="kicker">Install</p>
+      <h1>Build it for your own iPhone</h1>
+      <p class="lead">
+        Pocket Sessions is not in the App Store. You build it from the source code with Xcode and install it on your
+        own devices.
+      </p>
+    </div>
+  </section>
+
+  <section class="band alt" id="need">
+    <div class="wrap">
+      <h2>What you need</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>A Mac with Xcode</h3>
+          <p>The project is built with Xcode 27.2. The app runs on iOS 17 and later.</p>
+        </div>
+        <div class="card">
+          <h3>An Apple Developer account</h3>
+          <p>
+            The build signs the app with your own team and your own bundle identifier. The build commands below expect
+            a paid membership.
+          </p>
+        </div>
+        <div class="card">
+          <h3>A Pocket Casts account</h3>
+          <p>
+            You sign in with the account you already have. Your podcasts, progress and Up Next come along, and a
+            subscription you have keeps working.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="steps">
+    <div class="wrap">
+      <h2>Steps</h2>
+      <div class="prose">
+        <h3>1. Get the code</h3>
+        <pre><code>git clone {repo}.git
+cd pocket-sessions/ios</code></pre>
+
+        <h3>2. Install the build tools</h3>
+        <p>This installs the Ruby gems the project uses and creates an empty credentials file so the app builds.</p>
+        <pre><code>make install_dependencies
+make external_contributor</code></pre>
+
+        <h3>3. Fill in your own identity</h3>
+        <p>
+          Copy the example and enter your bundle identifier, your team ID, your app group and iCloud container, and the
+          identifier of your iPhone.
+        </p>
+        <pre><code>cp config/Local.xcconfig.example config/Local.xcconfig</code></pre>
+
+        <h3>4. Build and install</h3>
+        <p>With the iPhone connected and trusted:</p>
+        <pre><code>make device</code></pre>
+        <p>
+          You can also open <code>podcasts.xcodeproj</code> in Xcode, choose the <code>pocketcasts</code> scheme and
+          run it. <code>make testflight</code> uploads a build to TestFlight in your own account.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="know">
+    <div class="wrap">
+      <h2>Before you switch</h2>
+      <div class="cards two">
+        <div class="card">
+          <h3>It is called Pocket Casts on your Home Screen</h3>
+          <p>
+            The app keeps the original name and a red icon. It installs beside the App Store version, because it has
+            your bundle identifier, so check which of the two you are opening.
+          </p>
+        </div>
+        <div class="card">
+          <h3>It writes to your real account</h3>
+          <p>
+            The Inbox and session lineups are saved as playlists in your Pocket Casts account. You will see them in
+            other Pocket Casts apps, where they are ordinary playlists.
+          </p>
+        </div>
+        <div class="card">
+          <h3>No support from Pocket Casts</h3>
+          <p>
+            This is one person's fork, built for personal use. Report problems with it on
+            <a href={`${repo}/issues`}>this project's GitHub page</a>, not to Pocket Casts.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Licence</h3>
+          <p>
+            The app is a fork of <a href={upstream}>Automattic/pocket-casts-ios</a> and is available under the same
+            Mozilla Public License 2.0. Changes from the original are merged in regularly.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</Base>

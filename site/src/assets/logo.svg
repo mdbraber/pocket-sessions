@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Pocket Sessions">
+  <!-- A pocket with its seam, and a play mark inside. -->
+  <path fill="#4b4ce0" d="M14 7h36a8 8 0 0 1 8 8v18c0 14.400-11.600 25-26 25S6 47.400 6 33V15a8 8 0 0 1 8-8z"/>
+  <path fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="2.500" stroke-linecap="round" stroke-dasharray="5 5" d="M14.500 17.500h35"/>
+  <path fill="#fff" d="M25.500 27.200v15.600a1.800 1.800 0 0 0 2.750 1.530l12.500-7.800a1.800 1.800 0 0 0 0-3.060l-12.500-7.800a1.800 1.800 0 0 0-2.750 1.530z"/>
+</svg>

@@ -1,0 +1,128 @@
+---
+import Base from "../layouts/Base.astro";
+import Phone from "../components/Phone.astro";
+import syncSettings from "../assets/screens/sync-settings.png";
+import { repo } from "../site";
+---
+
+<Base
+  title="Sync · Pocket Sessions"
+  description="What syncs through your Pocket Casts account, what syncs through iCloud or your own server, and what the optional server adds."
+>
+  <section class="page-head">
+    <div class="wrap">
+      <p class="kicker">Sync</p>
+      <h1>What syncs, and where it goes</h1>
+      <p class="lead">
+        Your Pocket Casts account keeps syncing as it always did. The data that only this app has syncs separately:
+        through iCloud, through a server you run, or not at all.
+      </p>
+    </div>
+  </section>
+
+  <section class="band alt" id="what">
+    <div class="wrap">
+      <h2>Three kinds of data</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">Data</th><th scope="col">Syncs through</th><th scope="col">Good to know</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Podcasts, playback progress, playlists and Up Next</th>
+              <td><strong>Your Pocket Casts account</strong>, as in the original app.</td>
+              <td>
+                The Inbox and the lineup of each session are stored as ordinary playlists, so they travel this way too
+                and can show up as playlists in other Pocket Casts apps.
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Sessions data: session settings, pinned episodes and order, filter presets, and the record of what you have seen</th>
+              <td><strong>iCloud</strong>, <strong>your own server</strong>, or <strong>this device only</strong>. You choose.</td>
+              <td>This never goes to Pocket Casts. A change of mode takes effect the next time the app starts.</td>
+            </tr>
+            <tr>
+              <th scope="row">App preferences: badge choices, list sorting, Inbox options and playlist folders</th>
+              <td><strong>iCloud</strong>, always.</td>
+              <td>These use iCloud whichever mode you chose above, including This Device Only.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="modes">
+    <div class="wrap split">
+      <div class="text">
+        <h2>Choosing a mode</h2>
+        <p>Settings, <em>Synchronization</em> has three modes for sessions data.</p>
+        <h3>iCloud</h3>
+        <p>The default. Devices signed in to the same Apple account share sessions data. There is nothing to set up.</p>
+        <h3>Pocket Casts Sessions Server</h3>
+        <p>
+          Enter the address of a server you run. The app links it to your Pocket Casts account and sets up the device.
+          Your Pocket Casts password is not sent to the server for this.
+        </p>
+        <h3>This Device Only</h3>
+        <p>Sessions data stays on the device.</p>
+      </div>
+      <div class="shots">
+        <Phone src={syncSettings} alt="The Synchronization settings screen with the three modes" caption="Settings, Synchronization" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="server">
+    <div class="wrap">
+      <h2>The optional server</h2>
+      <p class="sub">
+        You do not need a server. It is a small program you host yourself, for people who want more than iCloud sync.
+      </p>
+      <div class="cards">
+        <div class="card">
+          <h3>Devices update each other sooner</h3>
+          <p>
+            The server tells your other devices when something changed, and can alert you to new episodes. Both need an
+            Apple push key that belongs to the app you built. Without one, an open app checks the server every 20
+            seconds.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Follow Now Playing</h3>
+          <p>
+            Off by default. When you start playing on one device, your idle devices switch to the same session and load
+            the same episode, paused. They never start playing on their own, and a device that is playing is left
+            alone.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Hooks for other software</h3>
+          <p>
+            The server can run a script or call a webhook when you make progress in an episode, finish it, reopen it or
+            archive it.
+          </p>
+        </div>
+      </div>
+
+      <div class="note after-cards">
+        <h3>What the server holds</h3>
+        <p>
+          The server keeps an access token for your Pocket Casts account, so it can read your subscriptions and
+          playback progress. It also keeps a copy of that data. Run it only on a machine you control.
+        </p>
+        <p>
+          <em>Proxy Pocket Casts API requests</em>, off by default, sends the app's Pocket Casts sync traffic through
+          your server on its way to Pocket Casts. The server then sees everything the app sends, including a sign-in.
+          Artwork, show notes and downloads still go direct.
+        </p>
+      </div>
+
+      <p class="lanes-note">
+        The server is in the <a href={`${repo}/tree/main/server`}><code>server</code> folder of the repository</a>,
+        with a Dockerfile and a description of its settings.
+      </p>
+    </div>
+  </section>
+</Base>

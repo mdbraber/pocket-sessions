@@ -1,0 +1,325 @@
+---
+import Base from "../layouts/Base.astro";
+import Phone from "../components/Phone.astro";
+import queue from "../assets/screens/queue.png";
+import afterThis from "../assets/screens/after-this-episode.png";
+import lineup from "../assets/screens/session-lineup.png";
+import episodes from "../assets/screens/session-episodes.png";
+import podcastSettings from "../assets/screens/podcast-settings.png";
+import playlistSettings from "../assets/screens/playlist-settings.png";
+---
+
+<Base
+  title="How sessions work · Pocket Sessions"
+  description="A session is a lineup of episodes that plays beside Up Next. What kinds there are, what happens to Up Next, and every option that changes what a session holds."
+>
+  <section class="page-head">
+    <div class="wrap">
+      <p class="kicker">Sessions</p>
+      <h1>How sessions work</h1>
+      <p class="lead">
+        A session is a lineup of episodes that plays beside Up Next. Starting one does not change Up Next, and when
+        the session runs out, playback goes back to Up Next.
+      </p>
+    </div>
+  </section>
+
+  <section class="band alt" id="kinds">
+    <div class="wrap">
+      <h2>Three kinds of session</h2>
+      <p class="sub">You never create a session as a separate thing. Podcasts and playlists have one.</p>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">Session of</th><th scope="col">What is in it</th><th scope="col">When it exists</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">A podcast you follow</th>
+              <td>Episodes of that podcast that you added, or that the podcast adds automatically.</td>
+              <td>From the first time you add an episode to it or press <em>Play Session</em> on the podcast.</td>
+            </tr>
+            <tr>
+              <th scope="row">A smart playlist</th>
+              <td>Episodes you added, plus episodes the playlist's rules cover that are already in another session.</td>
+              <td>The same way. A smart playlist can opt out with <em>Session Playlist</em> off.</td>
+            </tr>
+            <tr>
+              <th scope="row">A manual playlist</th>
+              <td>The playlist itself. Its episodes are the lineup.</td>
+              <td>Always. Every manual playlist is a session.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="playback">
+    <div class="wrap">
+      <h2>What plays, and when</h2>
+      <p class="sub">
+        An example: you are halfway through an episode from Up Next and start a session that holds three episodes.
+      </p>
+      <div class="lanes" role="img" aria-label="Diagram: Up Next plays episode A, a session of three episodes plays while Up Next waits, then Up Next continues with episode A and episode B.">
+        <div class="lane axis">
+          <span></span><span>Now</span><span>You start a session</span><span></span><span></span><span>Session is done</span><span></span>
+        </div>
+        <div class="lane">
+          <span class="lane-name">Up Next</span>
+          <span class="slot q">Episode A</span>
+          <span class="slot wait">waits</span>
+          <span class="slot wait">waits</span>
+          <span class="slot wait">waits</span>
+          <span class="slot q">Episode A, where you left it</span>
+          <span class="slot q">Episode B</span>
+        </div>
+        <div class="lane">
+          <span class="lane-name">Session</span>
+          <span class="slot"></span>
+          <span class="slot s">Episode 1</span>
+          <span class="slot s">Episode 2</span>
+          <span class="slot s">Episode 3</span>
+          <span class="slot"></span>
+          <span class="slot"></span>
+        </div>
+      </div>
+      <p class="lanes-note">
+        The episode you interrupted stays at the top of Up Next. A session starts at its first unfinished episode and
+        plays down the lineup. If Up Next is empty when it would take over, playback goes to the session you left
+        instead.
+      </p>
+
+      <div class="cards after-note">
+        <div class="card">
+          <h3>Starting a session</h3>
+          <p>
+            Press play on a session's row in the Queue tab, or tap an episode in its lineup. <em>Play Session</em> on a
+            playlist or podcast page opens the session in the Queue tab first.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Finished episodes</h3>
+          <p>
+            An episode you finish leaves a podcast or smart playlist session. A manual playlist keeps its episodes, and
+            playback skips the finished ones.
+          </p>
+        </div>
+        <div class="card">
+          <h3>An empty session</h3>
+          <p>
+            A session with nothing to play says so and plays nothing. Add episodes from the Inbox or from the session's
+            Episodes tab.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="queue">
+    <div class="wrap split wide">
+      <div class="text">
+        <h2>The Queue tab</h2>
+        <p>
+          The Queue tab lists everything you can play next. Up Next comes first, then the session you are in or used
+          last, then your other sessions.
+        </p>
+        <ul class="list">
+          <li>Each row shows the episode it would play next, the time left and how many episodes it holds.</li>
+          <li>Tapping a row opens its lineup. Nothing plays until you press play.</li>
+          <li>Swipe a session to remove it or move it to the top or bottom, or drag to reorder.</li>
+          <li><em>Search Sessions</em> filters the other sessions by name.</li>
+        </ul>
+        <h3>After this episode</h3>
+        <p>
+          Under the row that is playing, <em>After this episode</em> chooses where playback goes when the current
+          episode ends: continue where you are, switch to Up Next, or switch to another session. The choice applies
+          once, to this episode, on this device.
+        </p>
+      </div>
+      <div class="shots two">
+        <Phone src={queue} alt="The Queue tab with Up Next at the top, the current session and other sessions below" caption="Up Next and your sessions" />
+        <Phone src={afterThis} alt="The After this episode menu listing Continue, Up Next and other sessions" caption="Choosing what plays after this episode" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="lineup">
+    <div class="wrap split flip wide">
+      <div class="text">
+        <h2>Inside a session</h2>
+        <p>
+          A podcast or smart playlist session has two tabs. <em>Session</em> is the lineup: what will play, in order.{" "}
+          <em>Episodes</em> shows what the podcast or playlist has. It starts on the Not in Session preset, so you see
+          what you could still add.
+        </p>
+        <ul class="list">
+          <li>
+            <em>Sort By</em> and <em>Group By</em> are saved on the session and decide the play order. Dragging an
+            episode switches the order to Manual, and the app tells you.
+          </li>
+          <li>
+            Episodes you add by hand are pinned. Automatic clean-up never removes them, and it also leaves episodes
+            you have started.
+          </li>
+          <li>Filtering the lineup narrows what you see without changing what plays.</li>
+        </ul>
+      </div>
+      <div class="shots two">
+        <Phone src={lineup} alt="A session's lineup on the Session tab" caption="Session: what will play" />
+        <Phone src={episodes} alt="The Episodes tab of the same session, showing all episodes of the podcast" caption="Episodes: what you could add" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="options">
+    <div class="wrap">
+      <h2>Options that change what a session holds</h2>
+      <p class="sub">The first value in each row is the default.</p>
+      <div class="table-scroll">
+        <table class="options">
+          <caption>On a podcast, in Podcast Settings</caption>
+          <thead>
+            <tr><th scope="col">Option</th><th scope="col">Values</th><th scope="col">What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Add New Episodes to Inbox</th>
+              <td>Always · When not in Session or Up Next · Never</td>
+              <td>Whether new episodes of this podcast wait in the Inbox. Automatic adding draws from the Inbox, so <strong>Never</strong> also stops it.</td>
+            </tr>
+            <tr>
+              <th scope="row">Auto Add to Sessions</th>
+              <td>Off · On</td>
+              <td>New episodes join this podcast's sessions without you adding them.</td>
+            </tr>
+            <tr>
+              <th scope="row">Position in Session</th>
+              <td>On Top · On Bottom · After Last Added · Before Last Added</td>
+              <td>Where an episode lands in the lineup when you add it. <strong>Auto-Add Position</strong> sets the same for automatic adds.</td>
+            </tr>
+            <tr>
+              <th scope="row">Episodes per Session</th>
+              <td>No Limit · 1 · 2 · 3 · 5 · 10</td>
+              <td>Keeps only this podcast's newest episodes in every session. Older ones leave the session and are not archived. Episodes you added by hand do not count, and started episodes stay.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-scroll next">
+        <table class="options">
+          <caption>On a smart playlist, in Playlist Options</caption>
+          <thead>
+            <tr><th scope="col">Option</th><th scope="col">Values</th><th scope="col">What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Session Playlist</th>
+              <td>On · Off</td>
+              <td>Off hides this playlist's session. Its lineup is kept for when you turn it back on.</td>
+            </tr>
+            <tr>
+              <th scope="row">Fill Session</th>
+              <td>Automatic · Manual</td>
+              <td><strong>Automatic</strong> gathers episodes the playlist covers that are already in another session. <strong>Manual</strong> adds only what you add. Either way, episodes that leave the playlist drop out unless you pinned them.</td>
+            </tr>
+            <tr>
+              <th scope="row">Position in Session</th>
+              <td>On Top · On Bottom · After Last Added · Before Last Added</td>
+              <td>Where an added episode lands in this session's lineup.</td>
+            </tr>
+            <tr>
+              <th scope="row">Backfill this Session</th>
+              <td>Action</td>
+              <td>Adds the episodes that match the playlist's rules and are already in another session. Use it after you change the rules.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="shots pair">
+        <Phone src={podcastSettings} alt="Podcast settings with the Inbox, Up Next and Session groups" caption="Podcast Settings: Inbox, Up Next and Session" />
+        <Phone src={playlistSettings} alt="Smart playlist settings with Session Playlist and Fill Session" caption="Playlist Options on a smart playlist" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="linking">
+    <div class="wrap">
+      <h2>Sessions and Up Next together</h2>
+      <p class="sub">
+        Settings, <em>Up Next &amp; Session</em> decides how adding and removing behaves across all sessions. A
+        podcast can override the linking switches.
+      </p>
+      <div class="table-scroll">
+        <table class="options">
+          <thead>
+            <tr><th scope="col">Option</th><th scope="col">Values</th><th scope="col">What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Add to Session</th>
+              <td>All Matching Sessions · This Session Only · Ask Every Time</td>
+              <td>An episode can belong to its podcast's session and to playlist sessions. This sets which of them an add reaches.</td>
+            </tr>
+            <tr>
+              <th scope="row">Remove from Session</th>
+              <td>All Sessions · This Session Only · Ask Every Time</td>
+              <td>The same choice for removing.</td>
+            </tr>
+            <tr>
+              <th scope="row">Up Next Adds to Session</th>
+              <td>Off · On</td>
+              <td>Adding an episode to Up Next also adds it to its sessions.</td>
+            </tr>
+            <tr>
+              <th scope="row">Session Adds to Up Next</th>
+              <td>Off · On</td>
+              <td>Adding an episode to a session also adds it to Up Next.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="band alt" id="list-options">
+    <div class="wrap">
+      <h2>Options for the session list</h2>
+      <p class="sub">In the Queue tab's ⋯ menu.</p>
+      <div class="table-scroll">
+        <table class="options">
+          <thead>
+            <tr><th scope="col">Option</th><th scope="col">Values</th><th scope="col">What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Sort By</th>
+              <td>Manual · Last Played · Recently Updated · Name A–Z · Time Left</td>
+              <td>The order of your sessions. Recently Updated goes by the newest episode in each lineup. Dragging a session switches to Manual.</td>
+            </tr>
+            <tr>
+              <th scope="row">Group By</th>
+              <td>None · Session Type · Last Played</td>
+              <td>Puts sessions under headings. <strong>Reverse Group Order</strong> flips the headings.</td>
+            </tr>
+            <tr>
+              <th scope="row">Empty Up Next</th>
+              <td>Show · Hide</td>
+              <td>Hides the Up Next row while Up Next has no episodes.</td>
+            </tr>
+            <tr>
+              <th scope="row">Empty Sessions</th>
+              <td>Show · Hide</td>
+              <td>Hides sessions with nothing left to play.</td>
+            </tr>
+            <tr>
+              <th scope="row">Podcasts in Smart Playlists</th>
+              <td>Show · Hide</td>
+              <td>Hides a podcast's session when a smart playlist session already covers that podcast.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</Base>

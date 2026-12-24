@@ -1,0 +1,79 @@
+---
+import "@fontsource-variable/inter";
+import "../styles/site.css";
+import logo from "../assets/logo.svg";
+import { nav, repo, upstream } from "../site";
+
+interface Props {
+  title: string;
+  description: string;
+}
+const { title, description } = Astro.props;
+const path = Astro.url.pathname;
+const canonical = new URL(path, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={new URL("/og.png", Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <div class="wrap">
+        <a class="brand" href="/"><img src={logo.src} alt="" width="28" height="28" />Pocket Sessions</a>
+        <nav aria-label="Main">
+          {
+            nav.map((item) => (
+              <a href={item.href} aria-current={path === item.href ? "page" : undefined}>
+                {item.label}
+              </a>
+            ))
+          }
+        </nav>
+        <a class="source" href={repo}>GitHub</a>
+      </div>
+    </header>
+
+    <main id="main"><slot /></main>
+
+    <footer>
+      <div class="wrap">
+        <p class="notice">
+          Pocket Sessions is an independent fork of the open-source{" "}
+          <a href={upstream}>Pocket Casts iOS app</a>. It is not affiliated with, endorsed by or supported by
+          Pocket Casts or Automattic. Pocket Casts is a trademark of its owner.
+        </p>
+        <div class="foot-row">
+          <a class="brand small" href="/"><img src={logo.src} alt="" width="20" height="20" />Pocket Sessions</a>
+          <nav aria-label="Footer">
+            {nav.map((item) => <a href={item.href}>{item.label}</a>)}
+            <a href={repo}>GitHub</a>
+          </nav>
+        </div>
+      </div>
+    </footer>
+    <script is:inline>
+      // On phones each table row is shown as a block; give every cell its column heading.
+      for (const table of document.querySelectorAll("table")) {
+        const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+        for (const row of table.querySelectorAll("tbody tr")) {
+          [...row.children].forEach((cell, i) => {
+            if (cell.tagName === "TD" && heads[i]) cell.dataset.label = heads[i];
+          });
+        }
+      }
+    </script>
+  </body>
+</html>

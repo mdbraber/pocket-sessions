@@ -1,0 +1,147 @@
+---
+import Base from "../layouts/Base.astro";
+import Phone from "../components/Phone.astro";
+import swipe from "../assets/screens/inbox-swipe.png";
+import menu from "../assets/screens/inbox-menu.png";
+import presetPicker from "../assets/screens/preset-picker.png";
+import presetEditor from "../assets/screens/preset-editor.png";
+---
+
+<Base
+  title="Inbox and filter presets · Pocket Sessions"
+  description="The Inbox holds new episodes until you decide what to do with them. Filter presets are saved filters for every episode list."
+>
+  <section class="page-head">
+    <div class="wrap">
+      <p class="kicker">Inbox and filter presets</p>
+      <h1>Decide once what to do with a new episode</h1>
+      <p class="lead">
+        New episodes wait in the Inbox until you play, archive or clear them. Filter presets are saved filters you
+        can apply to any episode list.
+      </p>
+    </div>
+  </section>
+
+  <section class="band alt" id="inbox">
+    <div class="wrap split wide">
+      <div class="text">
+        <h2>The Inbox</h2>
+        <p>
+          The Inbox is the first tab. After each refresh, new episodes of the podcasts you follow arrive there. A
+          podcast you have just followed does not bring its back catalogue with it.
+        </p>
+        <p>
+          The dot next to an episode, anywhere in the app, means it is still in the Inbox. Tapping an episode in the
+          Inbox opens its details and does not start playing it.
+        </p>
+        <ul class="list">
+          <li>
+            Episodes you add to a session stay in the Inbox with an <em>In Session</em> mark, grouped at the top, until
+            you play or clear them.
+          </li>
+          <li>
+            <em>Mark All as Seen</em> at the end of the list clears the Inbox. Press and hold it to archive everything instead.
+          </li>
+          <li>
+            Group the Inbox by release date, podcast, folder, duration, session and more from the ⋯ menu.
+          </li>
+          <li>
+            A decision made on one device holds on the others. An episode you cleared does not come back because
+            another device had not caught up yet.
+          </li>
+        </ul>
+      </div>
+      <div class="shots two">
+        
+        <Phone src={swipe} alt="An Inbox row swiped to the right, showing the Add to Session and Add to buttons" caption="Swipe right to add to a session, Up Next or a playlist" />
+        <Phone src={menu} alt="The Inbox menu with Group By, Group Added Episodes on Top, Limit Groups, Download All and Archive All" caption="Grouping and other options in the ⋯ menu" />
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="in-and-out">
+    <div class="wrap">
+      <h2>What leaves the Inbox, and what stays</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">You do this</th><th scope="col">The episode</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Play it, even for a moment</th><td>Leaves the Inbox.</td></tr>
+            <tr><th scope="row">Archive it</th><td>Leaves the Inbox.</td></tr>
+            <tr><th scope="row">Clear from Inbox, or Mark All as Seen</th><td>Leaves the Inbox. Nothing else about the episode changes.</td></tr>
+            <tr><th scope="row">Add it to Up Next</th><td>Leaves the Inbox. It is in your queue now.</td></tr>
+            <tr>
+              <th scope="row">Add it to a session</th>
+              <td>
+                Stays, marked <strong>In Session</strong>. It leaves if the podcast is set to{" "}
+                <strong>When not in Session or Up Next</strong>.
+              </td>
+            </tr>
+            <tr><th scope="row">Unfollow the podcast</th><td>Its episodes leave the Inbox.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="lanes-note">
+        Each podcast has an <em>Add New Episodes to Inbox</em> setting: Always, When not in Session or Up Next, or
+        Never.
+      </p>
+    </div>
+  </section>
+
+  <section class="band alt" id="swipes">
+    <div class="wrap">
+      <h2>Swipes do the same thing on every list</h2>
+      <div class="cards two">
+        <div class="card">
+          <h3>Swipe right to add</h3>
+          <p>
+            <em>Add to Session</em>, the green button, puts the episode in its session. <em>Add to</em>, the blue
+            button, offers the top or bottom of Up Next, or a playlist.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Swipe left to put away</h3>
+          <p>
+            Archive or unarchive, clear from or return to the Inbox, and remove from the session when the episode is
+            in one. If it is in a session and in Up Next, the app asks which to remove it from.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="presets">
+    <div class="wrap split flip wide">
+      <div class="text">
+        <h2>Filter presets</h2>
+        <p>
+          A filter preset is a named filter, with a sort order and grouping if you want. Episode lists have one
+          labelled button that shows the active preset and lets you pick another.
+        </p>
+        <p>
+          The app starts with six: All Episodes, In Inbox, Downloaded, In Progress, Starred and Not in Session. The
+          last one is offered on a session's Episodes tab, where it shows what you could still add. You can edit,
+          reorder or delete presets and add your own under Settings, <em>Filter Presets</em>.
+        </p>
+        <h3>What a preset can filter on</h3>
+        <ul class="list">
+          <li>Podcasts or folders.</li>
+          <li>In the Inbox, starred, archived.</li>
+          <li>In a session, in Up Next, or in the session you are looking at.</li>
+          <li>Playing status and download status.</li>
+          <li>Audio or video, release date, and longer or shorter than a duration.</li>
+        </ul>
+        <p>
+          Presets sync between your devices. Which preset is active on a list is remembered per device. A preset that
+          carries a sort order changes the play order when you pick it on a session's lineup.
+        </p>
+      </div>
+      <div class="shots two">
+        <Phone src={presetPicker} alt="The Filters menu on an episode list, with All Episodes, In Inbox, Downloaded, In Progress, Starred and Edit Presets" caption="Picking a preset on a list" />
+        <Phone src={presetEditor} alt="The preset editor with its name, podcasts, and Inbox, Starred, Archived, Session and Up Next filters" caption="Editing a preset" />
+      </div>
+    </div>
+  </section>
+</Base>
