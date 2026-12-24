@@ -8,10 +8,15 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
     /// ServerSettings is the REAL app's account state — these tests run inside the app, so
     /// overwriting the syncing email signs the running app out of Pocket Casts. Put it back.
     private var realSyncingEmail: String?
+    private var realHasSynced = false
+    private var realHasSyncedAsPlus = false
 
     override func setUp() {
-        // Do not sync for episodes
+        realHasSynced = Settings.hasSyncedEpisodesForPlayback(year: 2023)
+        realHasSyncedAsPlus = Settings.hasSyncedEpisodesForPlaybackAsPlusUser(year: 2023)
+        // Do not sync for episodes: already synced, as the same (free) tier the builder sees.
         Settings.setHasSyncedEpisodesForPlayback(true, year: 2023)
+        Settings.setHasSyncedEpisodesForPlaybackAsPlusUser(false, year: 2023)
 
         // Pretend we're logged in
         realSyncingEmail = ServerSettings.syncingEmail()
@@ -20,13 +25,22 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
 
     override func tearDown() {
         ServerSettings.setSyncingEmail(email: realSyncingEmail)
+        Settings.setHasSyncedEpisodesForPlayback(realHasSynced, year: 2023)
+        Settings.setHasSyncedEpisodesForPlaybackAsPlusUser(realHasSyncedAsPlus, year: 2023)
+    }
+
+    /// The builder with the subscription state and the history sync pinned. Their defaults are the
+    /// real ones: the simulator's own account decides whether the user "has Plus", and a mismatch
+    /// with the saved tier triggers a real network sync, which fails in tests and builds nothing.
+    private func makeBuilder(dataManager: DataManager, model: StoryModel) -> EndOfYearStoriesBuilder {
+        EndOfYearStoriesBuilder(dataManager: dataManager, model: model, sync: { _ in true }, hasActiveSubscription: { false })
     }
 
     func testReturnListeningTimeStoryIfBiggerThanZero() async {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.topPodcastsToReturn = [
             TopPodcast(podcast: Podcast.previewPodcast(),
@@ -44,7 +58,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.listeningTimeToReturn = 0
         await builder.build()
@@ -57,7 +71,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.listenedCategoriesToReturn = [
             ListenedCategory(numberOfPodcasts: 1, categoryTitle: "title", mostListenedPodcast: Podcast.previewPodcast(), totalPlayedTime: 500, numberOfEpisodes: 5)
@@ -74,7 +88,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.listenedCategoriesToReturn = []
         await builder.build()
@@ -87,7 +101,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.topPodcastsToReturn = [
             TopPodcast(podcast: Podcast.previewPodcast(),
@@ -106,7 +120,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.listenedNumbersToReturn = ListenedNumbers(numberOfPodcasts: 0, numberOfEpisodes: 0)
         await builder.build()
@@ -119,7 +133,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.topPodcastsToReturn = [
             TopPodcast(podcast: Podcast.previewPodcast(),
@@ -139,7 +153,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.topPodcastsToReturn = []
         await builder.build()
@@ -152,7 +166,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.topPodcastsToReturn = [
             TopPodcast(podcast: Podcast.previewPodcast(),
@@ -172,7 +186,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         let episode = EpisodeMock()
         endOfYearManager.longestEpisodeToReturn = episode
@@ -187,7 +201,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.longestEpisodeToReturn = nil
         await builder.build()
@@ -201,7 +215,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.yearOverYearToReturn = YearOverYearListeningTime(
             totalPlayedTimeThisYear: 153,
@@ -219,7 +233,7 @@ class EndOfYearStoriesBuilderTests: XCTestCase {
         let endOfYearManager = EndOfYearManagerMock()
         let dataManager = DataManagerMock(endOfYearManager: endOfYearManager)
         let model = EndOfYear2023StoriesModel()
-        let builder = EndOfYearStoriesBuilder(dataManager: dataManager, model: model)
+        let builder = makeBuilder(dataManager: dataManager, model: model)
 
         endOfYearManager.episodesStartedAndCompleted = EpisodesStartedAndCompleted(
             started: 10,

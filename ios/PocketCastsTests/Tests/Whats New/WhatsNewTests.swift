@@ -22,7 +22,10 @@ class WhatsNewtests: XCTestCase {
         let whatsNew = WhatsNew(
             announcements: [announcement(version: "7.39")],
             previousOpenedVersion: "7.40",
-            currentVersion: "7.40"
+            currentVersion: "7.40",
+            // Pinned: the default reads the real saved setting, which the app and earlier
+            // tests leave behind, so the result would depend on what ran before.
+            lastWhatsNewShown: nil
         )
 
         XCTAssertNil(whatsNew.viewControllerToShow())
@@ -46,7 +49,10 @@ class WhatsNewtests: XCTestCase {
         let whatsNew = WhatsNew(
             announcements: [announcement(version: "7.41")],
             previousOpenedVersion: nil,
-            currentVersion: "7.41"
+            currentVersion: "7.41",
+            // Pinned: the default reads the real saved setting, which the app and earlier
+            // tests leave behind, so the result would depend on what ran before.
+            lastWhatsNewShown: nil
         )
 
         XCTAssertNil(whatsNew.viewControllerToShow())
@@ -57,7 +63,10 @@ class WhatsNewtests: XCTestCase {
         let whatsNew = WhatsNew(
             announcements: [announcement(version: "7.50")],
             previousOpenedVersion: "7.41",
-            currentVersion: "7.41"
+            currentVersion: "7.41",
+            // Pinned: the default reads the real saved setting, which the app and earlier
+            // tests leave behind, so the result would depend on what ran before.
+            lastWhatsNewShown: nil
         )
 
         XCTAssertNil(whatsNew.viewControllerToShow())
@@ -121,7 +130,10 @@ class WhatsNewtests: XCTestCase {
         let whatsNew = WhatsNew(
             announcements: [announcement(version: "7.40", isEnabled: false)],
             previousOpenedVersion: "7.39",
-            currentVersion: "7.40"
+            currentVersion: "7.40",
+            // Pinned: the default reads the real saved setting, which the app and earlier
+            // tests leave behind, so the result would depend on what ran before.
+            lastWhatsNewShown: nil
         )
 
         XCTAssertNil(whatsNew.viewControllerToShow())
