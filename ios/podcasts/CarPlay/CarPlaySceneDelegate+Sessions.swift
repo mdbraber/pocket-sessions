@@ -11,6 +11,10 @@ import PocketCastsUtils
 // the most recent session under it as a tile row, and every remaining session below that —
 // every session row opens its episode list (with a "Play Session" row) rather than playing
 // straight away, and the active world carries the playing indicator and a "Now Playing" subtitle.
+
+/// A session paired with its store playlist and its chooser row.
+typealias CarPlaySessionRow = (session: Session, store: EpisodeFilter, row: SessionListRow)
+
 extension CarPlaySceneDelegate {
 
     /// A session paired with its store playlist, in the phone chooser's order and honouring
@@ -18,14 +22,68 @@ extension CarPlaySceneDelegate {
     /// sessions exist and how they're ordered (it already drops the global Inbox, the hidden
     /// feeder stores, and sessions whose store playlist is gone).
     /// Fork: the built `SessionListRow` rides along, so counts match the phone's (unfinished only).
-    private var sessionRows: [(session: Session, store: EpisodeFilter, row: SessionListRow)] {
-        SessionListRows.current(sort: .recentlyPlayed, filters: .unfiltered)
+    ///
+    /// Building them loads every session's lineup, so the result is kept until a session, playlist
+    /// or playback-state notification drops it (`sessionRowsCache` is cleared in the notification
+    /// handlers) — one list reload, or one Now Playing update, builds them at most once. The age
+    /// limit is a backstop for the settings that shape the list but announce nothing.
+    private var sessionRows: [CarPlaySessionRow] {
+        if let cached = validSessionRowsCache { return cached }
+        let rows: [CarPlaySessionRow] = SessionListRows.current(sort: .recentlyPlayed, filters: .unfiltered)
             .compactMap { row in
                 guard let session = SessionStore.shared.session(uuid: row.sessionUuid),
                       let storeUuid = row.storeUuid,
                       let store = DataManager.shared.findPlaylist(uuid: storeUuid) else { return nil }
                 return (session, store, row)
             }
+        sessionRowsCache = (rows, Date())
+        return rows
+    }
+
+    private var validSessionRowsCache: [CarPlaySessionRow]? {
+        guard let cache = sessionRowsCache, Date().timeIntervalSince(cache.builtAt) < 10 else { return nil }
+        return cache.rows
+    }
+
+    /// Whether `sessionRows` would have any row — without building them.
+    ///
+    /// Asks the rows already built when there are some. Otherwise it applies the rules that decide
+    /// whether a session gets a row at all (`SessionListRows.current` with `.unfiltered`): not the
+    /// global Inbox, not opted out, its store exists and isn't hidden feed machinery, not a
+    /// podcast session a smart playlist covers (when that is hidden), and — with "Hide empty
+    /// sessions" on — something left to play; the active session always counts. Emptiness is one
+    /// grouped count for all stores, not a lineup load per session.
+    private var hasSessionRows: Bool {
+        if let cached = validSessionRowsCache { return !cached.isEmpty }
+
+        let activeUuid = Settings.playbackSession?.uuid
+        let hidePodcastsInSmart = Settings.hidePodcastSessionsInSmartPlaylist()
+        let hideEmpty = Settings.hideEmptySessions
+        var feederUuids: Set<String>?
+        var smartCoveredPodcasts: Set<String>?
+        var storesToCount = [EpisodeFilter]()
+
+        for session in SessionStore.shared.sessions {
+            guard !SessionManager.isOptedOut(feeder: session.feeder),
+                  session.uuid != SessionStore.globalInboxUuid,
+                  let storeUuid = session.storePlaylistUuid else { continue }
+            let isActive = activeUuid == storeUuid
+            if !isActive, hidePodcastsInSmart, case .podcast(let podcastUuid) = session.feeder {
+                let covered = smartCoveredPodcasts ?? SessionManager.shared.smartPlaylistCoveredPodcastUuids()
+                smartCoveredPodcasts = covered
+                if covered.contains(podcastUuid) { continue }
+            }
+            let feeders = feederUuids ?? SessionStore.shared.feederPlaylistUuids
+            feederUuids = feeders
+            guard !feeders.contains(storeUuid),
+                  let store = DataManager.shared.findPlaylist(uuid: storeUuid) else { continue }
+
+            if isActive || !hideEmpty { return true }
+            storesToCount.append(store)
+        }
+
+        guard !storesToCount.isEmpty else { return false }
+        return PlaylistListVisibility.emptySessionStoreUuids(among: storesToCount).count < storesToCount.count
     }
 
     /// True while a session (not the queue) owns playback.
@@ -130,7 +188,7 @@ extension CarPlaySceneDelegate {
 
     /// One session as a plain row: tap opens its episode list, where "Play Session" or an
     /// episode hands playback over.
-    private func switchRow(for row: (session: Session, store: EpisodeFilter, row: SessionListRow)) -> CPListItem {
+    private func switchRow(for row: CarPlaySessionRow) -> CPListItem {
         let isActive = sessionWorldActive && row.store.uuid == Settings.playbackSession?.uuid
         // Fork: what's still to play, counted as the phone counts it — not every store member.
         let remaining = row.row.episodeCount
@@ -211,7 +269,7 @@ extension CarPlaySceneDelegate {
     /// current session, then the recent sessions; tap one to open it. Nil when no
     /// session exists, because a one-row "Up Next" picker would switch nothing.
     func worldSwitchButton() -> CPNowPlayingButton? {
-        guard !sessionRows.isEmpty, let image = UIImage(systemName: "rectangle.stack") else { return nil }
+        guard hasSessionRows, let image = UIImage(systemName: "rectangle.stack") else { return nil }
         return CPNowPlayingImageButton(image: image) { [weak self] _ in
             DispatchQueue.main.async { self?.presentWorldSwitcher() }
         }

@@ -72,9 +72,16 @@ extension PlaylistFolderManager {
     }
 
     func previewPodcastUuids(forPlaylistUuids uuids: [String]) -> [String] {
+        previewPodcastUuids(forPlaylistUuids: uuids, among: DataManager.shared.allPlaylists(includeDeleted: false))
+    }
+
+    /// The same slots, picked from playlists already loaded (`allPlaylists(includeDeleted: false)`,
+    /// in its order) — for a caller working through several folders, which would otherwise query
+    /// the playlists once per folder. Queries for rule-less members; call off the main thread.
+    func previewPodcastUuids(forPlaylistUuids uuids: [String], among allPlaylists: [EpisodeFilter]) -> [String] {
         let members = Set(uuids)
         var result = [String]()
-        for playlist in DataManager.shared.allPlaylists(includeDeleted: false) where members.contains(playlist.uuid) {
+        for playlist in allPlaylists where members.contains(playlist.uuid) {
             // Prefer the explicit podcast rule; a manual playlist or a filter-all smart playlist has
             // no rule uuids, so fall back to the first podcast whose episode is actually in it —
             // otherwise the folder tile is blank even though it clearly has a podcast.

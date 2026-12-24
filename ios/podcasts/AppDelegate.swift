@@ -202,21 +202,50 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     // This method will be invoked even if the application was launched or resumed because of the remote notification. The respective delegate methods will be invoked first. Note that this behavior is in contrast to application:didReceiveRemoteNotification:, which is not called in those cases, and which will not be invoked if this method is implemented.
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        // A PCS silent push means session data or mirrored PC data moved on the
-        // server — fetch session changes too; the PC refresh below covers the rest.
-        if userInfo["pcsCursor"] != nil {
-            SessionServerSync.shared?.fetchFromPush()
-        }
         // Fork: an episode push can name an episode the ordinary refresh below will never return,
         // because PC's refresh service answers this device from its own delivery cursor rather than
         // the anchor we post. Ask again for just that podcast, from an older anchor, first.
         // See NewEpisodePushRecovery.
         NewEpisodePushRecovery.recover(userInfo: userInfo)
-        RefreshManager.shared.refreshPodcasts(completion: { refreshFetchResult in
-            self.updateBadgeAfterRefresh {
-                completionHandler(self.convertRefreshResult(result: refreshFetchResult))
+
+        let refresh = {
+            RefreshManager.shared.refreshPodcasts(completion: { refreshFetchResult in
+                self.updateBadgeAfterRefresh {
+                    completionHandler(self.convertRefreshResult(result: refreshFetchResult))
+                }
+            })
+        }
+
+        // A PCS silent push means session data or mirrored PC data moved on the server. Fetch the
+        // session changes, and let that fetch say whether Pocket Casts data moved too (it carries
+        // another device's nudge when it did): the refresh then runs once, here. Refreshing
+        // unconditionally as well as on the nudge was two refreshes per push, and a refresh for
+        // every push that only moved session data.
+        //
+        // Two kinds of push still always refresh: one that announces new episodes
+        // ("pcsNewEpisodes", or the alert shape's "eu"), and the server's episode watcher's wake,
+        // which is a cursor push with cursor 0 and no nudge behind it (server: watch.go) — it
+        // exists precisely to make every device refresh so the Inbox fills.
+        let announcesEpisodes = userInfo["pcsNewEpisodes"] != nil || userInfo["eu"] != nil
+        let pushedCursor = (userInfo["pcsCursor"] as? NSNumber)?.int64Value ?? 0
+        if userInfo["pcsCursor"] != nil, let sessionSync = SessionServerSync.shared {
+            if announcesEpisodes || pushedCursor <= 0 {
+                // The refresh below runs regardless; the nudge (if any) is handed to this fetch
+                // rather than starting a second one.
+                sessionSync.fetchFromPush { _ in }
+            } else {
+                sessionSync.fetchFromPush { refreshNeeded in
+                    if refreshNeeded {
+                        refresh()
+                    } else {
+                        completionHandler(.newData)
+                    }
+                }
+                badgeHelper.updateBadge()
+                return
             }
-        })
+        }
+        refresh()
         badgeHelper.updateBadge()
     }
 

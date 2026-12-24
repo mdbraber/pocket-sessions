@@ -19,7 +19,13 @@ class EpisodeSessionsViewModel: ObservableObject {
     @Published private(set) var rows: [Row] = []
 
     var episodeUuid: String? {
-        didSet { reload() }
+        didSet {
+            if episodeUuid != oldValue {
+                reloadForNewEpisode()
+            } else {
+                reload()
+            }
+        }
     }
 
     /// The host decides how to reach the playlist — the episode card dismisses itself
@@ -31,6 +37,11 @@ class EpisodeSessionsViewModel: ObservableObject {
     var onAddToSession: (() -> Void)?
 
     private var cancellables = Set<AnyCancellable>()
+
+    /// Rows are built here, off the main thread, one build at a time.
+    private static let loadQueue = DispatchQueue(label: "au.com.shiftyjelly.pocketcasts.episodeSessions", qos: .userInitiated)
+    /// Bumped (on the main thread) by every reload; a build that finds a newer one behind it is dropped.
+    private var loadGeneration = 0
 
     init(episodeUuid: String? = nil) {
         self.episodeUuid = episodeUuid
@@ -45,23 +56,65 @@ class EpisodeSessionsViewModel: ObservableObject {
                 .store(in: &cancellables)
         }
 
-        reload()
+        reloadForNewEpisode()
     }
 
+    /// A new episode with nothing on screen yet loads inline, so the tab never shows "not in any
+    /// session" for a moment before its rows; otherwise the old rows stay until the new ones land.
+    private func reloadForNewEpisode() {
+        guard let episodeUuid, rows.isEmpty, Thread.isMainThread else {
+            reload()
+            return
+        }
+        loadGeneration += 1
+        rows = Self.buildRows(episodeUuid: episodeUuid)
+    }
+
+    /// Rebuilds the rows off the main thread and publishes them on it. Several signals arrive per
+    /// change (an add posts playlistChanged and often SessionStore.changed): only the newest
+    /// request's rows are built and published.
     func reload() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.reload() }
+            return
+        }
+        loadGeneration += 1
+        let generation = loadGeneration
+
         guard let episodeUuid else {
             rows = []
             return
         }
 
-        rows = SessionManager.shared.sessionsHolding(episodeUuids: [episodeUuid])
+        Self.loadQueue.async { [weak self] in
+            // Skip the work if a newer request is already queued behind this one.
+            var isCurrent = false
+            DispatchQueue.main.sync { isCurrent = self?.loadGeneration == generation }
+            guard isCurrent else { return }
+
+            let rows = Self.buildRows(episodeUuid: episodeUuid)
+            DispatchQueue.main.async {
+                guard let self, self.loadGeneration == generation, self.rows != rows else { return }
+                self.rows = rows
+            }
+        }
+    }
+
+    /// The sessions holding the episode, most specific feeder first. Queries the database.
+    private static func buildRows(episodeUuid: String) -> [Row] {
+        let sessions = SessionManager.shared.sessionsHolding(episodeUuids: [episodeUuid])
+        guard !sessions.isEmpty else { return [] }
+        // Every lineup's size in one grouped query.
+        let memberCounts = DataManager.shared.playlistRowCounts(forPlaylistUuids: sessions.compactMap(\.storePlaylistUuid))
+
+        return sessions
             .compactMap { session -> (row: Row, feederCount: Int)? in
                 guard let store = SessionManager.shared.store(for: session), !store.playlistName.isEmpty else { return nil }
                 let row = Row(sessionUuid: session.uuid,
                               storeUuid: store.uuid,
                               name: store.playlistName,
-                              artwork: Self.artworkItems(for: session),
-                              episodeCount: SessionFeederEngine.storeMemberUuids(for: session).count)
+                              artwork: artworkItems(for: session, storeUuid: store.uuid),
+                              episodeCount: memberCounts[store.uuid] ?? 0)
                 return (row, SessionManager.shared.feederPodcastCount(session.feeder))
             }
             .sorted { $0.feederCount < $1.feederCount }
@@ -70,14 +123,11 @@ class EpisodeSessionsViewModel: ObservableObject {
 
     /// The same tiles the Playlists tab shows for this session's store: the feeder's stable
     /// podcasts, falling back to the lineup's podcasts (4-up grid, or a single tile under 4).
-    private static func artworkItems(for session: Session) -> [PlaylistArtworkView.ImageItem] {
+    private static func artworkItems(for session: Session, storeUuid: String) -> [PlaylistArtworkView.ImageItem] {
         var uuids = session.artworkPodcastUuids
         if uuids.isEmpty {
-            for episodeUuid in SessionFeederEngine.storeMemberUuids(for: session) {
-                guard let podcastUuid = DataManager.shared.findEpisode(uuid: episodeUuid)?.podcastUuid else { continue }
-                if !uuids.contains(podcastUuid) { uuids.append(podcastUuid) }
-                if uuids.count == 4 { break }
-            }
+            // The first four podcasts the lineup reaches — one query, not a lookup per member.
+            uuids = DataManager.shared.distinctPodcastUuids(inPlaylistUuid: storeUuid, limit: 4)
         }
         var tiles = Array(uuids.prefix(4))
         if tiles.count < 4 { tiles = Array(tiles.prefix(1)) }

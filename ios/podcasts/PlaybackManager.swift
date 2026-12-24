@@ -1175,6 +1175,13 @@ class PlaybackManager: ServerPlaybackDelegate {
     /// Whether the active playback session's list contains the episode.
     private func activeSessionContains(episode: BaseEpisode) -> Bool {
         guard let session = Settings.playbackSession else { return false }
+        #if !os(watchOS)
+        // A session playing a manual playlist (every store is one) is a membership-row lookup —
+        // this runs on every tap-to-play, before the player starts, and used to load the whole lineup.
+        if session.type != .podcast, let playlist = DataManager.shared.findPlaylist(uuid: session.uuid), playlist.manual {
+            return DataManager.shared.playlistContains(episodeUuid: episode.uuid, playlistUuid: playlist.uuid)
+        }
+        #endif
         return session.orderedEpisodes().contains { $0.uuid == episode.uuid }
     }
 

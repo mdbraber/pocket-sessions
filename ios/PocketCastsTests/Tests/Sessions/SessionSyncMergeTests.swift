@@ -112,6 +112,7 @@ final class SessionSyncMergeTests: XCTestCase {
         store.upsert(Session(uuid: "s", storePlaylistUuid: "store-s", feeder: .none))
         store.delete(sessionUuid: "s")
         store.upsert(Session(uuid: "t", feeder: .allPodcasts))
+        store.flushPendingWrites() // saves are coalesced and written in the background
 
         let reloaded = SessionStore(fileURL: fileURL)
         XCTAssertTrue(reloaded.isStoreTombstoned("store-s"))

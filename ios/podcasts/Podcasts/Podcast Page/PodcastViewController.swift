@@ -645,10 +645,25 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
         }
     }
 
-    @objc private func refreshEpisodes() {
-        guard let podcast else { return }
+    /// Fork: set while a notification-driven reload is waiting for the next main-loop turn.
+    private var refreshEpisodesScheduled = false
 
-        loadLocalEpisodes(podcast: podcast, animated: true)
+    /// The observers' reload. One user action posts several of the observed notifications in the
+    /// same turn (an archive: archive status, play status, the session sweep's playlistChanged…),
+    /// so they are answered by ONE reload on the next main-loop turn.
+    @objc private func refreshEpisodes() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.refreshEpisodes() }
+            return
+        }
+        guard !refreshEpisodesScheduled else { return }
+        refreshEpisodesScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshEpisodesScheduled = false
+            guard let podcast = self.podcast else { return }
+            self.loadLocalEpisodes(podcast: podcast, animated: true)
+        }
     }
 
     @objc private func upNextChanged() {
@@ -691,9 +706,19 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
     }
 
     func loadLocalEpisodes(podcast: Podcast, animated: Bool) {
-        cachedSessionMemberUuids = SessionStore.shared.session(forPodcast: podcast.uuid)
-            .map { Set(SessionFeederEngine.storeMemberUuids(for: $0)) } ?? []
-        cachedUnseenUuids = InboxManager.shared.unseenUuids()
+        // The two sets the rows read (in-session indicator, unread dot) are queries: they load on
+        // the serial operation queue, ahead of the list load queued below, so they are in place by
+        // the time that load's rows are configured.
+        let podcastSession = SessionStore.shared.session(forPodcast: podcast.uuid)
+        operationQueue.addOperation { [weak self] in
+            let sessionMembers = podcastSession.map { Set(SessionFeederEngine.storeMemberUuids(for: $0)) } ?? []
+            let unseen = InboxManager.shared.unseenUuids()
+            DispatchQueue.main.sync {
+                guard let self else { return }
+                self.cachedSessionMemberUuids = sessionMembers
+                self.cachedUnseenUuids = unseen
+            }
+        }
 
         switch episodesListMode {
         case .session:
@@ -798,54 +823,89 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
 
     /// Fork: builds episodeInfo from the session store's lineup so the inline Session
     /// tab reuses the entire standard episodes pipeline (cells, taps, multi-select).
+    ///
+    /// The lineup is read and shaped on the operation queue (one query for its members); only the
+    /// table update happens on the main thread.
     private func loadSessionEpisodes(podcast: Podcast, animated: Bool) {
+        // Search applies here too: server matches by uuid, plus a local title match so
+        // store members from other podcasts don't silently vanish while searching.
+        let searching = isSearching
+        let uuidsToFilter = searching ? uuidsThatMatchSearch : nil
+        let searchTerm = searchController?.searchText ?? ""
+
+        operationQueue.addOperation { [weak self] in
+            let finalData = PodcastViewController.sessionTabData(podcast: podcast, searching: searching, uuidsToFilter: uuidsToFilter, searchTerm: searchTerm)
+
+            DispatchQueue.main.sync {
+                // The tab may have changed while this was queued; its own load follows.
+                guard let self, self.showingSession else { return }
+
+                self.navTitleLabel.text = podcast.title
+                if animated {
+                    let changeSet = StagedChangeset(source: self.episodeInfo, target: finalData)
+                    do {
+                        try SJCommonUtils.catchException {
+                            self.episodesTable.reload(using: changeSet, with: .none, setData: { data in
+                                self.episodeInfo = data
+                            })
+                        }
+                    } catch {
+                        self.episodeInfo = finalData
+                        self.reloadData()
+                    }
+                } else {
+                    self.episodeInfo = finalData
+                    self.reloadData()
+                }
+                self.updateSearchHeader()
+                if self.isMultiSelectEnabled {
+                    self.updateSelectAllBtn()
+                }
+            }
+        }
+    }
+
+    /// The Session tab's sections. Queries the database; call off the main thread.
+    nonisolated private static func sessionTabData(podcast: Podcast, searching: Bool, uuidsToFilter: [String]?, searchTerm: String) -> [ArraySection<String, ListItem>] {
         let searchHeader = ListHeader(headerTitle: L10n.search, isSectionHeader: true, sectionNumber: -1)
         var finalData = [ArraySection<String, ListItem>(model: searchHeader.headerTitle, elements: [searchHeader])]
 
-        // Search applies here too: server matches by uuid, plus a local title match so
-        // store members from other podcasts don't silently vanish while searching.
-        let uuidsToFilter = isSearching ? uuidsThatMatchSearch : nil
-        let searchTerm = searchController?.searchText ?? ""
+        let session = SessionStore.shared.session(forPodcast: podcast.uuid)
+        let tintColor = AppTheme.appTintColor
 
-        var episodes = [ListItem]()
-        if let session = SessionStore.shared.session(forPodcast: podcast.uuid),
-           let storeUuid = session.storePlaylistUuid,
-           let store = DataManager.shared.findPlaylist(uuid: storeUuid) {
-            let tintColor = AppTheme.appTintColor
-            episodes = DataManager.shared.positionedEpisodeUuids(for: store)
-                .compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        // Fork: the lineup renders in its one saved order — no display sort on top of it. Changing
+        // that order is the session's Sort By, kept in the positions by `LineupSort`.
+        var listEpisodes = [ListEpisode]()
+        if let storeUuid = session?.storePlaylistUuid, DataManager.shared.findPlaylist(uuid: storeUuid) != nil {
+            let matchingUuids = uuidsToFilter.map { Set($0) }
+            listEpisodes = DataManager.shared.playlistMemberEpisodes(playlistUuid: storeUuid)
                 .filter { episode in
-                    guard let uuidsToFilter else { return true }
-                    return uuidsToFilter.contains(episode.uuid) || (!searchTerm.isEmpty && episode.displayableTitle().localizedCaseInsensitiveContains(searchTerm))
+                    guard let matchingUuids else { return true }
+                    return matchingUuids.contains(episode.uuid) || (!searchTerm.isEmpty && episode.displayableTitle().localizedCaseInsensitiveContains(searchTerm))
                 }
                 .map { ListEpisode(episode: $0, tintColor: tintColor) }
         }
-        // Fork: the lineup renders in its one saved order — no display sort on top of it. Changing
-        // that order is the session's Sort By, kept in the positions by `LineupSort`.
-        var listEpisodes = episodes.compactMap { $0 as? ListEpisode }
 
         // Fork: if you're listening to an episode of this podcast AS PART OF A SESSION,
         // surface it at the top of this podcast's Session tab even when the store it's
         // playing from is a different session (e.g. a smart-playlist session). Gated on
         // session playback — a plain queue episode must NOT appear here.
-        if !isSearching,
+        if !searching,
            PlaybackManager.shared.isPlayingSessionEpisode,
            let current = PlaybackManager.shared.currentEpisode as? Episode,
            current.parentPodcast()?.uuid == podcast.uuid,
            !listEpisodes.contains(where: { $0.episode.uuid == current.uuid }) {
-            listEpisodes.insert(ListEpisode(episode: current, tintColor: AppTheme.appTintColor), at: 0)
+            listEpisodes.insert(ListEpisode(episode: current, tintColor: tintColor), at: 0)
         }
         // The Session tab's preset narrows what it shows (the session still plays in full).
-        if let session = SessionStore.shared.session(forPodcast: podcast.uuid),
-           FilterPresets.isNarrowing(.session, singlePodcast: true) {
+        if let session, FilterPresets.isNarrowing(.session, singlePodcast: true) {
             listEpisodes = FilterPresets.filter(listEpisodes, by: FilterPresets.active(.session, singlePodcast: true),
                                                 thisSessionStoreUuid: session.storePlaylistUuid, singlePodcast: true) { $0.episode }
         }
-        episodes = listEpisodes
+        var episodes: [ListItem] = listEpisodes
         // A grouped session: label its runs (the lineup is already in group order — `LineupSort`
         // keeps it arranged). Not while searching, where the matches are a scattered subset.
-        if !isSearching, let session = SessionStore.shared.session(forPodcast: podcast.uuid),
-           case let groupBy = LineupSort.grouping(of: session), groupBy != .none {
+        if !searching, let session, case let groupBy = LineupSort.grouping(of: session), groupBy != .none {
             episodes = EpisodeGrouper.runs(listEpisodes, by: groupBy) { $0.episode }
                 .flatMap { run -> [ListItem] in [PlaylistGroupHeaderPlaceholder(title: run.title)] + run.items }
         }
@@ -853,38 +913,7 @@ class PodcastViewController: PCViewController, PodcastActionsDelegate, MultiSele
             episodes = [NoSearchResultsPlaceholder()]
         }
         finalData.append(ArraySection(model: "episodes", elements: episodes))
-
-        let apply = { [weak self] in
-            guard let self else { return }
-
-            self.navTitleLabel.text = podcast.title
-            if animated {
-                let changeSet = StagedChangeset(source: self.episodeInfo, target: finalData)
-                do {
-                    try SJCommonUtils.catchException {
-                        self.episodesTable.reload(using: changeSet, with: .none, setData: { data in
-                            self.episodeInfo = data
-                        })
-                    }
-                } catch {
-                    self.episodeInfo = finalData
-                    self.reloadData()
-                }
-            } else {
-                self.episodeInfo = finalData
-                self.reloadData()
-            }
-            self.updateSearchHeader()
-            if self.isMultiSelectEnabled {
-                self.updateSelectAllBtn()
-            }
-        }
-
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
-        }
+        return finalData
     }
 
     @objc func hideSearchKeyboard() {

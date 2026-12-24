@@ -67,6 +67,43 @@ final class ForkSettingsSync {
     private let debounce = Debounce(delay: 2)
     private var applyingRemote = false
 
+    /// The per-podcast / per-page keys (see `prefixes`) known to exist in the local defaults. A push
+    /// reads exactly these, plus the exact keys, instead of copying every defaults domain to find
+    /// them. Seeded by one scan at start, extended by `pull`, by `noteLocalKey`, and by a rescan of
+    /// the app's own domain at most every `rescanInterval`. Guarded by `knownKeysLock`.
+    private var knownPrefixedKeys = Set<String>()
+    private let knownKeysLock = NSLock()
+    private var lastPrefixScan = Date.distantPast
+    private var trailingScanScheduled = false
+    /// How long a prefixed key written without `noteLocalKey` can wait to be noticed.
+    private static let rescanInterval: TimeInterval = 30
+
+    private static func isPrefixedKey(_ key: String) -> Bool {
+        prefixes.contains(where: { key.hasPrefix($0) })
+    }
+
+    /// Tells the sync about a prefixed key the moment it is written, so it uploads with the next
+    /// push instead of waiting for the periodic rescan. Safe from any thread; ignores other keys.
+    func noteLocalKey(_ key: String) {
+        guard Self.isPrefixedKey(key) else { return }
+        knownKeysLock.lock()
+        knownPrefixedKeys.insert(key)
+        knownKeysLock.unlock()
+    }
+
+    /// Finds prefixed keys by scanning the app's own defaults domain only (not the global,
+    /// argument and registration domains `dictionaryRepresentation()` also copies).
+    private func rescanPrefixedKeys() {
+        lastPrefixScan = Date()
+        let domain = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
+            ?? UserDefaults.standard.dictionaryRepresentation()
+        let found = domain.keys.filter(Self.isPrefixedKey)
+        knownKeysLock.lock()
+        // Replaced, not merged: a key that was removed locally stops being read.
+        knownPrefixedKeys = Set(found)
+        knownKeysLock.unlock()
+    }
+
     func start() {
         NotificationCenter.default.addObserver(self, selector: #selector(storeChangedExternally(_:)),
                                                name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
@@ -94,13 +131,35 @@ final class ForkSettingsSync {
         return Self.exactKeys.filter { !Self.pointerKeys.contains($0) }
     }
 
+    /// Runs on the main thread (from `start` and from the debounce).
     private func pushAll() {
-        let defaults = UserDefaults.standard.dictionaryRepresentation()
+        let defaults = UserDefaults.standard
         var changed = false
         for key in syncedExactKeys {
-            changed = push(key: key, value: defaults[key]) || changed
+            changed = push(key: key, value: defaults.object(forKey: key)) || changed
         }
-        for (key, value) in defaults where Self.prefixes.contains(where: { key.hasPrefix($0) }) {
+
+        // Prefixed keys: look for new ones at most every `rescanInterval`; in between, push the
+        // ones already known. When a push lands inside the interval, one trailing push is
+        // scheduled for its end, so a key written without `noteLocalKey` is never missed, only
+        // delayed.
+        let sinceScan = Date().timeIntervalSince(lastPrefixScan)
+        if sinceScan >= Self.rescanInterval {
+            rescanPrefixedKeys()
+        } else if !trailingScanScheduled {
+            trailingScanScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.rescanInterval - sinceScan) + 0.1) { [weak self] in
+                self?.trailingScanScheduled = false
+                self?.pushAll()
+            }
+        }
+        knownKeysLock.lock()
+        let prefixedKeys = knownPrefixedKeys
+        knownKeysLock.unlock()
+        for key in prefixedKeys {
+            // A key with no local value is skipped, as it always was (the old loop only visited
+            // keys present in the defaults): removals of these keys have never been pushed.
+            guard let value = defaults.object(forKey: key) else { continue }
             changed = push(key: key, value: value) || changed
         }
         if changed {
@@ -160,6 +219,7 @@ final class ForkSettingsSync {
             }
             if let remote {
                 UserDefaults.standard.set(remote, forKey: key)
+                noteLocalKey(key)
             } else {
                 UserDefaults.standard.removeObject(forKey: key)
             }

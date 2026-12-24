@@ -21,12 +21,68 @@ class PlaylistFolderManager {
     private static let foldersKey = "SJPlaylistFolders"
     private static let membershipKey = "SJPlaylistFolderMembership" // playlistUuid -> folderUuid
 
+    // MARK: - In-memory copy
+
+    /// What UserDefaults holds, decoded once. A reload of the Playlists page asks for the folders
+    /// and for a playlist's folder once per playlist; each ask used to decode the folders JSON and
+    /// bridge the whole membership dictionary again.
+    ///
+    /// UserDefaults stays the source of truth. The copy is dropped on every write made here and
+    /// whenever UserDefaults changes at all (settings sync writes these keys directly), so the
+    /// next read goes back to the store.
+    private struct Snapshot {
+        /// Sorted by `sortPosition`.
+        var folders: [PlaylistFolder]?
+        var folderUuids: Set<String>?
+        var membership: [String: String]?
+    }
+
+    private let lock = NSLock()
+    private var snapshot = Snapshot()
+    private var defaultsObserver: NSObjectProtocol?
+
+    private init() {
+        // Posted for any change to the defaults, from any thread — including the settings sync
+        // applying another device's folders, which writes the keys without going through here.
+        defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.invalidateCache()
+        }
+    }
+
+    /// Drops the in-memory copy; the next read decodes UserDefaults again.
+    func invalidateCache() {
+        lock.lock()
+        snapshot = Snapshot()
+        lock.unlock()
+    }
+
     // MARK: - Folders
 
     func allFolders() -> [PlaylistFolder] {
-        guard let data = UserDefaults.standard.data(forKey: Self.foldersKey),
-              let folders = try? JSONDecoder().decode([PlaylistFolder].self, from: data) else { return [] }
-        return folders.sorted { $0.sortPosition < $1.sortPosition }
+        lock.lock()
+        defer { lock.unlock() }
+        return lockedFolders()
+    }
+
+    /// Call with `lock` held.
+    private func lockedFolders() -> [PlaylistFolder] {
+        if let folders = snapshot.folders { return folders }
+        var folders = [PlaylistFolder]()
+        if let data = UserDefaults.standard.data(forKey: Self.foldersKey),
+           let decoded = try? JSONDecoder().decode([PlaylistFolder].self, from: data) {
+            folders = decoded.sorted { $0.sortPosition < $1.sortPosition }
+        }
+        snapshot.folders = folders
+        snapshot.folderUuids = Set(folders.map(\.uuid))
+        return folders
+    }
+
+    /// Call with `lock` held.
+    private func lockedMembership() -> [String: String] {
+        if let membership = snapshot.membership { return membership }
+        let membership = UserDefaults.standard.dictionary(forKey: Self.membershipKey) as? [String: String] ?? [:]
+        snapshot.membership = membership
+        return membership
     }
 
     func folder(uuid: String) -> PlaylistFolder? {
@@ -78,9 +134,12 @@ class PlaylistFolderManager {
     // MARK: - Membership
 
     func folderUuid(forPlaylist playlistUuid: String) -> String? {
-        let uuid = membershipMap()[playlistUuid]
+        lock.lock()
+        defer { lock.unlock() }
+        guard let uuid = lockedMembership()[playlistUuid] else { return nil }
         // A membership pointing at a deleted folder means top level.
-        return uuid.flatMap { folder(uuid: $0) != nil ? $0 : nil }
+        _ = lockedFolders()
+        return snapshot.folderUuids?.contains(uuid) == true ? uuid : nil
     }
 
     func setFolder(_ folderUuid: String?, forPlaylist playlistUuid: String) {
@@ -115,29 +174,88 @@ class PlaylistFolderManager {
     /// too. The count under the folder row must use THIS, not the raw membership, which otherwise
     /// counts hidden session stores/feeders (the reported wrong count).
     func visiblePlaylists(inFolder folderUuid: String) -> [EpisodeFilter] {
-        playlists(inFolder: folderUuid)
-            .filter { SessionManager.shared.sessionStoreVisible(playlistUuid: $0.uuid) }
-            .filter { !SessionManager.shared.storeHasVisibleSmartFeeder(playlistUuid: $0.uuid) }
-            .filter { !Settings.hideEmptySessions || !SessionManager.shared.sessionIsEmpty(storePlaylistUuid: $0.uuid) }
+        PlaylistListVisibility.visible(playlists(inFolder: folderUuid))
     }
 
     // MARK: - Storage
 
     private func membershipMap() -> [String: String] {
-        UserDefaults.standard.dictionary(forKey: Self.membershipKey) as? [String: String] ?? [:]
+        lock.lock()
+        defer { lock.unlock() }
+        return lockedMembership()
     }
 
     private func persist(folders: [PlaylistFolder]) {
         if let data = try? JSONEncoder().encode(folders) {
             UserDefaults.standard.set(data, forKey: Self.foldersKey)
         }
+        // After the write (whose own change notification may already have dropped the copy):
+        // the next read decodes what was just stored.
+        invalidateCache()
     }
 
     private func persist(membership: [String: String]) {
         UserDefaults.standard.set(membership, forKey: Self.membershipKey)
+        invalidateCache()
     }
 
     private func notifyChanged() {
         NotificationCenter.postOnMainThread(notification: Self.foldersChanged)
+    }
+}
+
+/// Fork: which playlists the Playlists world shows, per the "Session Playlists" preferences — the
+/// three rules the overview, its grid and the folder pages all apply, answered for a whole list at
+/// once instead of with queries per playlist.
+enum PlaylistListVisibility {
+    /// `playlists` without the ones the preferences hide: session stores whose kind is switched
+    /// off, a smart-playlist session's store when its smart playlist is itself listed, and — with
+    /// "Hide empty sessions" on — session stores with nothing left to play. Order is kept.
+    ///
+    /// Queries the database (a few grouped queries in total).
+    static func visible(_ playlists: [EpisodeFilter]) -> [EpisodeFilter] {
+        guard !playlists.isEmpty else { return [] }
+        let byUuid = Dictionary(playlists.map { ($0.uuid, $0) }, uniquingKeysWith: { first, _ in first })
+        let shown = playlists
+            .filter { SessionManager.shared.sessionStoreVisible(playlistUuid: $0.uuid) }
+            .filter { !storeHasVisibleSmartFeeder($0, knownPlaylists: byUuid) }
+        guard Settings.hideEmptySessions else { return shown }
+        let empty = emptySessionStoreUuids(among: shown)
+        return shown.filter { !empty.contains($0.uuid) }
+    }
+
+    /// `SessionManager.storeHasVisibleSmartFeeder`, resolving the feeder from playlists already in
+    /// hand where it can (that method looks the feeder up once per store).
+    private static func storeHasVisibleSmartFeeder(_ playlist: EpisodeFilter, knownPlaylists: [String: EpisodeFilter]) -> Bool {
+        guard let session = SessionStore.shared.session(forStore: playlist.uuid),
+              case .smartPlaylist(let feederUuid) = session.feeder,
+              let feeder = knownPlaylists[feederUuid] ?? DataManager.shared.findPlaylist(uuid: feederUuid) else { return false }
+        return !feeder.playlistName.hasSuffix(" — feed")
+    }
+
+    /// The session stores among `playlists` with nothing left to play — what
+    /// `SessionManager.sessionIsEmpty` answers one store (and one full lineup load) at a time.
+    ///
+    /// A store is a manual playlist, and a manual playlist's session plays its members (the first
+    /// `maxFilterItems` of them): it is empty exactly when none is unfinished and unarchived, which
+    /// one grouped count answers for every store. Anything that isn't such a playlist (not manual,
+    /// or longer than that cap) is still asked the original way.
+    static func emptySessionStoreUuids(among playlists: [EpisodeFilter]) -> Set<String> {
+        let stores = playlists.filter { SessionStore.shared.session(forStore: $0.uuid) != nil }
+        guard !stores.isEmpty else { return [] }
+
+        let manualUuids = stores.filter(\.manual).map(\.uuid)
+        let rowCounts = DataManager.shared.playlistRowCounts(forPlaylistUuids: manualUuids)
+        let countable = Set(manualUuids.filter { (rowCounts[$0] ?? 0) <= Constants.Limits.maxFilterItems })
+        let unfinished = DataManager.shared.unfinishedEpisodeCounts(inPlaylistUuids: Array(countable))
+
+        var empty = Set<String>()
+        for store in stores {
+            let isEmpty = countable.contains(store.uuid)
+                ? (unfinished[store.uuid] ?? 0) == 0
+                : SessionManager.shared.sessionIsEmpty(storePlaylistUuid: store.uuid)
+            if isEmpty { empty.insert(store.uuid) }
+        }
+        return empty
     }
 }

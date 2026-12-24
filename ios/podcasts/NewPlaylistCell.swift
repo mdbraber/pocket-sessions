@@ -2,6 +2,7 @@ import Combine
 import UIKit
 import SwiftUI
 import PocketCastsDataModel
+import PocketCastsServer
 import PocketCastsUtils
 
 class NewPlaylistCell: ThemeableCell {
@@ -26,6 +27,7 @@ class NewPlaylistCell: ThemeableCell {
     private var viewModel = NewPlaylistCellViewModel()
     private var playlistCountLoadTask: Task<Void, Never>?
     private var playlistImageLoadTask: Task<Void, Never>?
+    private var badgeLoadTask: Task<Void, Never>?
     private var playlistID: String = ""
     private var cancellables = Set<AnyCancellable>()
 
@@ -111,6 +113,8 @@ class NewPlaylistCell: ThemeableCell {
         playlistCountLoadTask = nil
         playlistImageLoadTask?.cancel()
         playlistImageLoadTask = nil
+        badgeLoadTask?.cancel()
+        badgeLoadTask = nil
         if FeatureFlag.playlistCacheInvalidation.enabled {
             cancellables.removeAll()
         }
@@ -146,15 +150,30 @@ class NewPlaylistCell: ThemeableCell {
         // Fork: the row badge (replaces the plain count when a type is chosen).
         let badgeType = Settings.playlistsBadgeType
         viewModel.badgeType = badgeType
+        badgeLoadTask?.cancel()
+        badgeLoadTask = nil
         if badgeType != .off {
-            Task { [weak self] in
-                guard let self else { return }
-                let loadingPlaylist = playlistID
-                let count = SessionFeederEngine.badgeCount(forPlaylist: playlist, badgeType: badgeType)
-                guard self.playlistID == loadingPlaylist else { return }
-                await MainActor.run {
-                    if count != self.viewModel.badgeCount {
-                        self.viewModel.badgeCount = count
+            let loadingPlaylist = playlist.uuid
+            let cache = PlaylistBadgeCountCache.shared
+            if let cached = cache.count(forPlaylist: loadingPlaylist, badgeType: badgeType) {
+                if cached != viewModel.badgeCount {
+                    viewModel.badgeCount = cached
+                }
+            } else {
+                // Detached: a plain `Task` here inherits the cell's main actor, and some badge
+                // types load the playlist's whole episode list to count it.
+                badgeLoadTask = Task.detached(priority: .utility) { [weak self] in
+                    let generation = cache.generation
+                    let count = SessionFeederEngine.badgeCount(forPlaylist: playlist, badgeType: badgeType)
+                    cache.store(count, forPlaylist: loadingPlaylist, badgeType: badgeType, generation: generation)
+                    guard let self, !Task.isCancelled else { return }
+                    await MainActor.run {
+                        // The cell may have been reused for another playlist (or another badge
+                        // type) while the count was worked out.
+                        guard self.playlistID == loadingPlaylist, self.viewModel.badgeType == badgeType else { return }
+                        if count != self.viewModel.badgeCount {
+                            self.viewModel.badgeCount = count
+                        }
                     }
                 }
             }
@@ -240,5 +259,74 @@ class NewPlaylistCell: ThemeableCell {
 
     func hideSeparator(_ hide: Bool) {
         separatorView.alpha = hide ? 0 : 1
+    }
+}
+
+/// Fork: a playlist row's badge number, remembered per playlist so scrolling a row back into view
+/// (or a table reload that changes nothing) doesn't count the playlist again.
+///
+/// It owns no data: everything is dropped on any of the notifications that make the Playlists page
+/// reload or that can move a count, and the next row to appear counts afresh.
+final class PlaylistBadgeCountCache {
+    static let shared = PlaylistBadgeCountCache()
+
+    private struct Key: Hashable {
+        let playlistUuid: String
+        let badgeType: BadgeType
+    }
+
+    private let lock = NSLock()
+    private var counts = [Key: Int]()
+    private var currentGeneration = 0
+    private var observers = [NSObjectProtocol]()
+
+    private init() {
+        let names: [Notification.Name] = [
+            Constants.Notifications.playlistChanged,
+            PlaylistFolderManager.foldersChanged,
+            SessionStore.changed,
+            Constants.Notifications.episodePlayStatusChanged,
+            Constants.Notifications.episodeArchiveStatusChanged,
+            Constants.Notifications.upNextQueueChanged,
+            Constants.Notifications.manyEpisodesChanged,
+            Constants.Notifications.episodeStarredChanged,
+            Constants.Notifications.episodeDownloaded,
+            Constants.Notifications.episodeDownloadStatusChanged,
+            ServerNotifications.podcastsRefreshed,
+            ServerNotifications.syncCompleted
+        ]
+        observers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.invalidate()
+            }
+        }
+    }
+
+    /// Bumped by every `invalidate()`. Read it before counting and hand it to `store`, so a count
+    /// that was under way when the data changed is not remembered.
+    var generation: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentGeneration
+    }
+
+    func count(forPlaylist playlistUuid: String, badgeType: BadgeType) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return counts[Key(playlistUuid: playlistUuid, badgeType: badgeType)]
+    }
+
+    func store(_ count: Int, forPlaylist playlistUuid: String, badgeType: BadgeType, generation: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == currentGeneration else { return }
+        counts[Key(playlistUuid: playlistUuid, badgeType: badgeType)] = count
+    }
+
+    func invalidate() {
+        lock.lock()
+        currentGeneration += 1
+        counts.removeAll()
+        lock.unlock()
     }
 }

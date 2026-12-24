@@ -26,7 +26,7 @@ final class FilterPresetStore {
 
     private static let activePresetKey = "SJActiveFilterPreset"
 
-    struct Document: Codable {
+    struct Document: Codable, Equatable {
         var presets: [FilterPreset] = []
         /// Seeded once. Without this, deleting a built-in would just resurrect it on next launch —
         /// and built-ins are seeds, not fixtures.
@@ -60,6 +60,7 @@ final class FilterPresetStore {
     private var document = Document()
     private let queue = DispatchQueue(label: "au.com.pocketcasts.filterpresetstore")
     private let fileURL: URL
+    private let writer: CoalescedFileWriter
 
     static var defaultFileURL: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -69,8 +70,16 @@ final class FilterPresetStore {
     /// `fileURL` is injectable so the decode-safety tests can point a store at a temp file.
     init(fileURL: URL = FilterPresetStore.defaultFileURL) {
         self.fileURL = fileURL
+        writer = CoalescedFileWriter(fileURL: fileURL, label: "au.com.pocketcasts.filterpresetstore.io")
         load()
         seedIfNeeded()
+    }
+
+    /// Writes any mutation still waiting for its coalesced save, synchronously. The store does this
+    /// itself when the app resigns active, enters the background or terminates; tests call it before
+    /// reading the file back.
+    func flushPendingWrites() {
+        writer.flush()
     }
 
     // MARK: - Presets
@@ -105,8 +114,14 @@ final class FilterPresetStore {
 
     func delete(uuid: String) {
         mutate { $0.presets.removeAll { $0.uuid == uuid } }
-        // Clear it from whichever scope was pointing at it.
-        for scope in FilterScope.allCases where activePresetUuid(for: scope) == uuid {
+        clearActivePreset(ifAmong: [uuid])
+    }
+
+    /// Clears a deleted preset from whichever scope was pointing at it.
+    private func clearActivePreset(ifAmong deletedUuids: Set<String>) {
+        guard !deletedUuids.isEmpty else { return }
+        for scope in FilterScope.allCases {
+            guard let active = activePresetUuid(for: scope), deletedUuids.contains(active) else { continue }
             setActivePresetUuid(nil, for: scope)
         }
     }
@@ -176,47 +191,90 @@ final class FilterPresetStore {
 
     // MARK: - Cloud
 
+    /// Cloud sync taps every LOCAL mutation here: old and new snapshots, on the store queue.
+    /// `applyRemoteBatch` never calls it, so a remote change is not echoed back into the sync engine.
     var cloudDiffHandler: ((_ old: FilterPresetStoreSnapshot, _ new: FilterPresetStoreSnapshot) -> Void)?
-    private var applyingRemote = false
 
     var snapshot: FilterPresetStoreSnapshot {
         queue.sync { FilterPresetStoreSnapshot(document: document) }
     }
 
-    func applyRemote(_ block: @escaping () -> Void) {
-        applyingRemote = true
-        block()
-        applyingRemote = false
+    /// One remote preset record, as `applyRemoteBatch` takes them.
+    enum RemoteChange {
+        case upsert(FilterPreset)
+        case delete(uuid: String)
+    }
+
+    /// Applies every preset record of one fetch in ONE mutation — one save, one notification —
+    /// in the order given, without echoing any of it back to the sync engine. A remote copy equal
+    /// to what is stored changes nothing and notifies no one.
+    func applyRemoteBatch(_ changes: [RemoteChange]) {
+        guard !changes.isEmpty else { return }
+        var deleted = Set<String>()
+        mutate(remote: true) { document in
+            for change in changes {
+                switch change {
+                case .upsert(let preset):
+                    if let index = document.presets.firstIndex(where: { $0.uuid == preset.uuid }) {
+                        document.presets[index] = preset
+                    } else {
+                        document.presets.append(preset)
+                    }
+                    deleted.remove(preset.uuid)
+                case .delete(let uuid):
+                    document.presets.removeAll { $0.uuid == uuid }
+                    deleted.insert(uuid)
+                }
+            }
+        }
+        clearActivePreset(ifAmong: deleted)
     }
 
     // MARK: - Persistence
 
     /// `notify: false` is for the seeding `init` runs: nothing can have read the store before it
     /// exists, and an observer reading `shared` from inside its own one-time initialization traps.
-    private func mutate(notify: Bool = true, _ block: (inout Document) -> Void) {
-        queue.sync {
+    /// `remote: true` is a change that came FROM the sync engine: saved and announced, but not
+    /// handed to `cloudDiffHandler`.
+    ///
+    /// A mutation that leaves the document as it was saves nothing and notifies no one — a remote
+    /// apply of this device's own upload is exactly that, and it used to rewrite the file and
+    /// reload every observing list each time.
+    private func mutate(notify: Bool = true, remote: Bool = false, _ block: (inout Document) -> Void) {
+        let didChange: Bool = queue.sync {
             let old = document
             block(&document)
+            guard document != old else { return false }
             save()
-            if !applyingRemote, let handler = cloudDiffHandler {
+            if !remote, let handler = cloudDiffHandler {
                 handler(FilterPresetStoreSnapshot(document: old), FilterPresetStoreSnapshot(document: document))
             }
+            return true
         }
-        if notify {
+        if didChange, notify {
             NotificationCenter.postChangedWithoutBlocking(Self.changed)
         }
     }
 
     private func load() {
         queue.sync {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let loaded = try? JSONDecoder().decode(Document.self, from: data) else { return }
-            document = loaded
+            guard let data = try? Data(contentsOf: fileURL) else { return } // no file yet — fresh store
+            do {
+                document = try JSONDecoder().decode(Document.self, from: data)
+            } catch {
+                // The file exists but won't decode. Set it aside (as `SessionStore` does) before
+                // seeding saves the built-ins over it.
+                let quarantine = fileURL.deletingPathExtension().appendingPathExtension("corrupt.json")
+                try? FileManager.default.removeItem(at: quarantine)
+                try? FileManager.default.moveItem(at: fileURL, to: quarantine)
+            }
         }
     }
 
+    /// Called on the store queue. Only hands the new document (a value copy) to the writer; the
+    /// encode and the atomic write happen on the writer's queue, once per burst of mutations.
     private func save() {
-        guard let data = try? JSONEncoder().encode(document) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let snapshot = document
+        writer.schedule { try? JSONEncoder().encode(snapshot) }
     }
 }

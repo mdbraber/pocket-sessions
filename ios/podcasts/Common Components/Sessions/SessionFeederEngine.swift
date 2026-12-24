@@ -159,11 +159,73 @@ enum SessionFeederEngine {
         }
     }
 
-    /// This feeder's unseen episodes: its domain ∩ the Inbox playlist.
+    /// Rows of the episode table that are in the Inbox playlist and not archived — the bounded side
+    /// of every "feeder ∩ Inbox" question (the Inbox holds a few hundred episodes; a feeder's domain
+    /// can be every episode of every podcast).
+    private static func inInboxClause(column prefix: String = "") -> String {
+        "\(prefix)uuid IN (SELECT episodeUuid FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = '\(DataManager.inboxPlaylistUuid)') AND \(prefix)archived = 0"
+    }
+
+    /// This feeder's unseen episodes: its domain ∩ the Inbox playlist, newest first.
+    ///
+    /// Driven from the Inbox side: the query only ever touches Inbox members, instead of loading the
+    /// feeder's whole domain and intersecting in Swift.
     static func inboxEpisodes(for session: Session) -> [Episode] {
-        let unseen = InboxManager.shared.unseenUuids()
-        guard !unseen.isEmpty else { return [] }
-        return domainEpisodes(for: session).filter { unseen.contains($0.uuid) && !$0.archived }
+        switch session.feeder {
+        case .none:
+            return []
+        case .podcast(let uuid):
+            return DataManager.shared.findEpisodesWhere(
+                customWhere: "podcastUuid = ? AND \(inInboxClause()) ORDER BY publishedDate DESC",
+                arguments: [uuid]
+            )
+        case .smartPlaylist(let uuid):
+            guard let playlist = DataManager.shared.findPlaylist(uuid: uuid) else { return [] }
+            let query = PlaylistQueryBuilder.query(
+                clause: .episode,
+                for: playlist,
+                episodeUuidToAdd: playlist.episodeUuidToAddToQueries(),
+                limit: 0,
+                shouldShowArchived: true,
+                extraWhere: inInboxClause(column: "episode.")
+            )
+            return DataManager.shared.findPlaylistEpisodesWhere(query: query, arguments: nil)
+        case .allPodcasts:
+            let optedOut = optOutPodcastUuids()
+            return DataManager.shared.findEpisodesWhere(
+                customWhere: "podcastUuid IN (SELECT uuid FROM \(DataManager.podcastTableName) WHERE subscribed = 1) AND \(inInboxClause()) ORDER BY publishedDate DESC",
+                arguments: nil
+            )
+            .filter { !optedOut.contains($0.podcastUuid) }
+        }
+    }
+
+    /// The uuids of a feeder's whole domain, newest first — for callers that only test membership
+    /// (the reconciler). A podcast or all-podcasts domain reads one column instead of whole rows.
+    static func domainEpisodeUuids(for session: Session) -> [String] {
+        switch session.feeder {
+        case .none:
+            return []
+        case .podcast(let uuid):
+            return DataManager.shared.episodeUuids(where: "podcastUuid = ? ORDER BY publishedDate DESC", arguments: [uuid])
+        case .smartPlaylist(let uuid):
+            guard let playlist = DataManager.shared.findPlaylist(uuid: uuid) else { return [] }
+            let query = PlaylistQueryBuilder.query(
+                clause: .episode,
+                for: playlist,
+                episodeUuidToAdd: playlist.episodeUuidToAddToQueries(),
+                limit: 0,
+                shouldShowArchived: true
+            )
+            return DataManager.shared.episodeUuids(fromEpisodeQuery: query)
+        case .allPodcasts:
+            let optedOut = optOutPodcastUuids()
+            let optOutClause = optedOut.isEmpty ? "" : " AND podcastUuid NOT IN (\(optedOut.map { _ in "?" }.joined(separator: ",")))"
+            return DataManager.shared.episodeUuids(
+                where: "podcastUuid IN (SELECT uuid FROM \(DataManager.podcastTableName) WHERE subscribed = 1)\(optOutClause) ORDER BY publishedDate DESC",
+                arguments: Array(optedOut)
+            )
+        }
     }
 
     // MARK: - Session membership
@@ -196,12 +258,15 @@ enum SessionFeederEngine {
 
     /// Bulk session-lineup counts — the podcast page's Session tab number.
     static func sessionBadgeCounts(forPodcasts podcasts: [Podcast]) -> [String: Int] {
-        var counts = [String: Int]()
+        var storeByPodcast = [String: String]()
         for podcast in podcasts {
-            guard let session = SessionStore.shared.session(forPodcast: podcast.uuid) else { continue }
-            counts[podcast.uuid] = storeMemberUuids(for: session).count
+            guard let store = SessionStore.shared.session(forPodcast: podcast.uuid)?.storePlaylistUuid else { continue }
+            storeByPodcast[podcast.uuid] = store
         }
-        return counts
+        guard !storeByPodcast.isEmpty else { return [:] }
+        // One grouped count for every store, not two queries per podcast.
+        let countsByStore = DataManager.shared.playlistRowCounts(forPlaylistUuids: Array(Set(storeByPodcast.values)))
+        return storeByPodcast.mapValues { countsByStore[$0] ?? 0 }
     }
 
     /// A smart playlist's unseen count: |Inbox ∩ that playlist's results|.
@@ -212,9 +277,17 @@ enum SessionFeederEngine {
         if playlist.manual {
             return DataManager.shared.playlistEpisodeUuids(for: playlist.uuid).intersection(unseen).count
         }
-        return EpisodesDataManager().playlistEpisodes(for: playlist, limit: 0)
-            .filter { unseen.contains($0.episode.uuid) }
-            .count
+        // The playlist's own query, narrowed to Inbox members and read as uuids — not every matching
+        // episode loaded whole and intersected in Swift.
+        let query = PlaylistQueryBuilder.query(
+            clause: .episode,
+            for: playlist,
+            episodeUuidToAdd: playlist.episodeUuidToAddToQueries(),
+            limit: 0,
+            shouldShowArchived: true,
+            extraWhere: "episode.uuid IN (SELECT episodeUuid FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = '\(DataManager.inboxPlaylistUuid)')"
+        )
+        return DataManager.shared.episodeUuids(fromEpisodeQuery: query).count
     }
 
     /// The playlist page's Session count — its session's lineup size. A MANUAL playlist IS its own
@@ -243,10 +316,15 @@ enum SessionFeederEngine {
             guard let latest else { return 0 }
             return latest.unplayed() && !latest.archived ? 1 : 0
         case .allUnplayed:
-            return EpisodesDataManager().playlistEpisodes(for: playlist, limit: 0)
-                .compactMap { $0.episode as? Episode }
-                .filter { !$0.played() && !$0.archived }
-                .count
+            let query = PlaylistQueryBuilder.query(
+                clause: .episode,
+                for: playlist,
+                episodeUuidToAdd: playlist.episodeUuidToAddToQueries(),
+                limit: 0,
+                shouldShowArchived: true,
+                extraWhere: "episode.playingStatus != \(PlayingStatus.completed.rawValue) AND episode.archived = 0"
+            )
+            return DataManager.shared.episodeUuids(fromEpisodeQuery: query).count
         case .anyInInbox:
             return min(inboxBadgeCount(forPlaylist: playlist), 1)
         case .inboxCount:

@@ -4,19 +4,21 @@ import PocketCastsDataModel
 /// Fork: one entry in the Playlists grid — either a folder tile or a playlist tile —
 /// so both kinds share a single ordered list and drag order can interleave them.
 enum PlaylistGridItem: Identifiable {
-    case folder(PlaylistFolder)
+    /// A folder and its tile's artwork slots — computed by the reload that built the item, so the
+    /// grid's body doesn't query for them on every evaluation.
+    case folder(PlaylistFolder, previewPodcastUuids: [String])
     case playlist(EpisodeFilter)
 
     var id: String {
         switch self {
-        case .folder(let folder): return "playlist-folder-\(folder.uuid)"
+        case .folder(let folder, _): return "playlist-folder-\(folder.uuid)"
         case .playlist(let playlist): return playlist.uuid
         }
     }
 
     var sortPosition: Int32 {
         switch self {
-        case .folder(let folder): return folder.sortPosition
+        case .folder(let folder, _): return folder.sortPosition
         case .playlist(let playlist): return playlist.sortPosition
         }
     }
@@ -41,13 +43,12 @@ struct PlaylistsGridView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: columns), spacing: 16) {
                 ForEach(items) { item in
                     switch item {
-                    case .folder(let folder):
+                    case .folder(let folder, let previewPodcastUuids):
                         Button {
                             onFolderTapped(folder)
                         } label: {
                             VStack(spacing: 6) {
-                                PlaylistFolderPreviewTile(color: folder.color,
-                                                          podcastUuids: PlaylistFolderManager.shared.previewPodcastUuids(inFolder: folder.uuid))
+                                PlaylistFolderPreviewTile(color: folder.color, podcastUuids: previewPodcastUuids)
                                 caption(folder.name)
                             }
                         }

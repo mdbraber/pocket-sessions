@@ -97,6 +97,10 @@ class PlaylistsViewController: PCViewController, FilterCreatedDelegate {
 
     private var gridHost: UIHostingController<AnyView>?
 
+    /// Fork: the rows of the last reload, in display order — what the grid is built from. (The
+    /// table's own `listPlaylistItems` trails it while a diff animates.) Main thread only.
+    private var latestRows: [ListPlaylist]?
+
     private var firstTimeLoading = true
 
     lazy var informationalBannerCoordinator: InformationalBannerViewCoordinator = {
@@ -307,7 +311,15 @@ class PlaylistsViewController: PCViewController, FilterCreatedDelegate {
         gridHost?.view.isHidden = playlistsLayout == .list || listPlaylistItems.isEmpty
     }
 
+    /// Shows the last reload's rows as a grid — only when a grid layout is selected. In the list
+    /// layout there is no grid to keep up to date, so a reload costs it nothing; switching to a
+    /// grid layout (`applyLayout`) builds it then.
+    ///
+    /// The rows come ready from the background reload (filtered, ordered, folder artwork
+    /// resolved), so nothing here queries.
     private func refreshGrid() {
+        guard playlistsLayout != .list else { return }
+
         if gridHost == nil {
             let host = UIHostingController(rootView: AnyView(EmptyView()))
             host.view.backgroundColor = .clear
@@ -324,24 +336,12 @@ class PlaylistsViewController: PCViewController, FilterCreatedDelegate {
             gridHost = host
         }
 
-        let folders = PlaylistFolderManager.shared.allFolders()
-        let feederUuids = SessionStore.shared.feederPlaylistUuids
-        let playlists = DataManager.shared.allPlaylists(includeDeleted: false)
-            .filter { PlaylistFolderManager.shared.folderUuid(forPlaylist: $0.uuid) == nil && !feederUuids.contains($0.uuid) }
-            .filter { SessionManager.shared.sessionStoreVisible(playlistUuid: $0.uuid) }
-            // A smart-playlist session's store is redundant with its visible smart playlist (which
-            // opens the session) — show only the smart playlist, not both.
-            .filter { !SessionManager.shared.storeHasVisibleSmartFeeder(playlistUuid: $0.uuid) }
-            .filter { !Settings.hideEmptySessions || !SessionManager.shared.sessionIsEmpty(storePlaylistUuid: $0.uuid) }
-
-        let items: [PlaylistGridItem]
-        if playlistsSortOrder == .titleAtoZ {
-            items = folders.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }.map { PlaylistGridItem.folder($0) }
-                + playlists.sorted { $0.playlistName.localizedCaseInsensitiveCompare($1.playlistName) == .orderedAscending }.map { PlaylistGridItem.playlist($0) }
-        } else {
-            // Drag-and-drop: interleave folders and playlists by their shared sort position.
-            items = (folders.map { PlaylistGridItem.folder($0) } + playlists.map { PlaylistGridItem.playlist($0) })
-                .sorted { $0.sortPosition < $1.sortPosition }
+        // Already in the page's order: by name (folders first) or the shared drag order.
+        let items: [PlaylistGridItem] = (latestRows ?? listPlaylistItems).map { row -> PlaylistGridItem in
+            if let folderRow = row as? ListPlaylistFolder {
+                return .folder(folderRow.folder, previewPodcastUuids: folderRow.previewPodcastUuids)
+            }
+            return .playlist(row.playlist)
         }
 
         let grid = PlaylistsGridView(
@@ -430,18 +430,25 @@ class PlaylistsViewController: PCViewController, FilterCreatedDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
+            // One pass over the playlists answers everything below: which folder each is in, which
+            // the Session Playlists preferences hide, and each folder's count and artwork.
+            let folderManager = PlaylistFolderManager.shared
+            let allPlaylists = DataManager.shared.allPlaylists(includeDeleted: false)
+            let visibleUuids = Set(PlaylistListVisibility.visible(allPlaylists).map(\.uuid))
+            let folderMembers = Dictionary(grouping: allPlaylists) { folderManager.folderUuid(forPlaylist: $0.uuid) ?? "" }
+
             // Fork: Playlist Folders lead the list; playlists inside a folder show on
             // the folder's own page instead of the top level.
-            var folderRows: [ListPlaylist] = PlaylistFolderManager.shared.allFolders().map { folder in
+            var folderRows: [ListPlaylist] = folderManager.allFolders().map { folder -> ListPlaylist in
+                let members = folderMembers[folder.uuid] ?? []
                 // Count only what's visible when the folder is opened (not hidden session stores/feeders).
-                ListPlaylistFolder(folder: folder, count: PlaylistFolderManager.shared.visiblePlaylists(inFolder: folder.uuid).count)
+                return ListPlaylistFolder(folder: folder,
+                                          count: members.filter { visibleUuids.contains($0.uuid) }.count,
+                                          previewPodcastUuids: folderManager.previewPodcastUuids(forPlaylistUuids: members.map(\.uuid), among: allPlaylists))
             }
             let feederUuids = SessionStore.shared.feederPlaylistUuids
-            var playlistRows = DataManager.shared.allPlaylists(includeDeleted: false)
-                .filter { PlaylistFolderManager.shared.folderUuid(forPlaylist: $0.uuid) == nil && !feederUuids.contains($0.uuid) }
-                .filter { SessionManager.shared.sessionStoreVisible(playlistUuid: $0.uuid) }
-                .filter { !SessionManager.shared.storeHasVisibleSmartFeeder(playlistUuid: $0.uuid) }
-                .filter { !Settings.hideEmptySessions || !SessionManager.shared.sessionIsEmpty(storePlaylistUuid: $0.uuid) }
+            var playlistRows = (folderMembers[""] ?? [])
+                .filter { !feederUuids.contains($0.uuid) && visibleUuids.contains($0.uuid) }
                 .map { ListPlaylist(playlist: $0) }
             // Fork: fold the legacy folders-first/playlists-first split into one shared
             // position space (once), so drag order can interleave the two kinds.
@@ -462,6 +469,7 @@ class PlaylistsViewController: PCViewController, FilterCreatedDelegate {
             }
 
             DispatchQueue.main.async {
+                self.latestRows = newData
                 self.refreshGrid()
             }
 

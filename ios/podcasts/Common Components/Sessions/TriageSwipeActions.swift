@@ -194,7 +194,20 @@ enum TriageSwipes {
     /// The remove counterpart: the session stack with an xmark badged top-right,
     /// knocked out with a ring of empty space (episode-removenext style). Template
     /// image — tint it per surface.
+    ///
+    /// Composited once per point size: it is a template drawn in black, so it depends on nothing but
+    /// the size (not on the theme), and it used to be re-rendered for every swipe.
     static func sessionRemoveImage(pointSize: CGFloat = 17) -> UIImage? {
+        let key = NSNumber(value: Double(pointSize))
+        if let cached = sessionRemoveImageCache.object(forKey: key) { return cached }
+        guard let image = renderSessionRemoveImage(pointSize: pointSize) else { return nil }
+        sessionRemoveImageCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private static let sessionRemoveImageCache = NSCache<NSNumber, UIImage>()
+
+    private static func renderSessionRemoveImage(pointSize: CGFloat) -> UIImage? {
         let baseConfig = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .bold)
         let xConfig = UIImage.SymbolConfiguration(pointSize: pointSize * 0.42, weight: .black)
         guard let base = UIImage(systemName: "rectangle.stack", withConfiguration: baseConfig),
@@ -251,6 +264,12 @@ enum TriageSwipes {
                     EpisodeManager.unarchiveEpisode(episode: fresh, fireNotification: true)
                 } else {
                     EpisodeManager.archiveEpisode(episode: fresh, fireNotification: true)
+                    // Archiving takes an episode out of the Inbox. The sweep does that 0.3 s after
+                    // the archive notification; doing it here means the `reload()` below already
+                    // sees the Inbox without it, instead of the row lingering until the sweep.
+                    if InboxManager.shared.isUnseen(episodeUuid: uuid) {
+                        InboxManager.shared.markSeen(episodeUuids: [uuid])
+                    }
                 }
             }
             reload()
@@ -259,8 +278,9 @@ enum TriageSwipes {
 
     static func seenToggle(for episode: BaseEpisode, reload: @escaping () -> Void) -> TriageSwipe {
         let uuid = episode.uuid
+        // Asked once per swipe: the same answer picks the icon, the label and the action.
         let unseen = InboxManager.shared.isUnseen(episodeUuid: uuid)
-        return TriageSwipe(image: seenImage(for: episode),
+        return TriageSwipe(image: seenImage(unseen: unseen),
                            backgroundColor: ThemeColor.support01(), // blue, echoing the unread dot
                            accessibilityLabel: unseen ? L10n.episodeMarkSeen : L10n.episodeMarkUnseen) {
             if unseen {
@@ -275,8 +295,11 @@ enum TriageSwipes {
     /// The seen iconography, everywhere — blue, a circle echoing the unread dot: a filled circle when
     /// unseen (the dot you're clearing), a hollow one when seen (the dot you'd add back).
     static func seenImage(for episode: BaseEpisode) -> UIImage? {
-        let unseen = InboxManager.shared.isUnseen(episodeUuid: episode.uuid)
-        return UIImage(systemName: unseen ? "circle.fill" : "circle",
+        seenImage(unseen: InboxManager.shared.isUnseen(episodeUuid: episode.uuid))
+    }
+
+    static func seenImage(unseen: Bool) -> UIImage? {
+        UIImage(systemName: unseen ? "circle.fill" : "circle",
                        withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .bold))?
             .withTintColor(.white, renderingMode: .alwaysOriginal)
     }

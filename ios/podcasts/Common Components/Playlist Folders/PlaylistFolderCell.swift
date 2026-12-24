@@ -35,8 +35,9 @@ class PlaylistFolderCell: ThemeableCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(folder: PlaylistFolder, count: Int) {
-        let podcastUuids = PlaylistFolderManager.shared.previewPodcastUuids(inFolder: folder.uuid)
+    /// `previewPodcastUuids` are the tile's artwork slots, computed by the list's background reload
+    /// (see `ListPlaylistFolder`) — finding them takes queries, which don't belong in cell setup.
+    func configure(folder: PlaylistFolder, count: Int, previewPodcastUuids podcastUuids: [String]) {
         contentConfiguration = UIHostingConfiguration {
             HStack(spacing: 12) {
                 PlaylistFolderPreviewTile(color: folder.color, podcastUuids: podcastUuids)

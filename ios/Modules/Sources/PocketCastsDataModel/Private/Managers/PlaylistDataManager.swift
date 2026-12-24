@@ -672,13 +672,22 @@ class PlaylistDataManager {
         guard !episodeUuids.isEmpty else { return }
         dbQueue.write { db in
             do {
-                let rs = try db.executeQuery("SELECT episodeUuid FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = ? ORDER BY episodePosition ASC", values: [playlist.uuid])
-                var order = [String]()
-                while rs.next() { order.append(DBUtils.nonNilStringFromColumn(resultSet: rs, columnName: "episodeUuid")) }
+                let rs = try db.executeQuery("SELECT id, episodeUuid, episodePosition FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = ? ORDER BY episodePosition ASC", values: [playlist.uuid])
+                var rows = [(id: Int64, uuid: String, position: Int)]()
+                while rs.next() {
+                    rows.append((id: rs.longLongInt(forColumn: "id"),
+                                 uuid: DBUtils.nonNilStringFromColumn(resultSet: rs, columnName: "episodeUuid"),
+                                 position: rs.long(forColumn: "episodePosition")))
+                }
 
                 // Re-adding an already-positioned episode moves it: drop it from the base order first.
                 let incoming = Set(episodeUuids)
-                order.removeAll { incoming.contains($0) }
+                if rows.contains(where: { incoming.contains($0.uuid) }) {
+                    let placeholders = episodeUuids.map { _ in "?" }.joined(separator: ",")
+                    try db.executeUpdate("DELETE FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = ? AND episodeUuid IN (\(placeholders))", values: [playlist.uuid] + episodeUuids)
+                    rows.removeAll { incoming.contains($0.uuid) }
+                }
+                let order = rows.map(\.uuid)
 
                 // The first index below the head; 0 when there is no head in the lineup.
                 let floor = headUuid.flatMap { order.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
@@ -692,10 +701,18 @@ class PlaylistDataManager {
                 case .afterLastInserted: index = order.firstIndex(of: anchorUuid).map { $0 + 1 } ?? floor
                 case .beforeLastInserted: index = order.firstIndex(of: anchorUuid) ?? order.count
                 }
-                order.insert(contentsOf: episodeUuids, at: min(max(index, floor), order.count))
+                let insertIndex = min(max(index, floor), order.count)
 
-                try db.executeUpdate("DELETE FROM \(DataManager.playlistEpisodeTableName) WHERE playlist_uuid = ?", values: [playlist.uuid])
-                try self.insertPositionRows(episodeUuids: order, startingAt: 0, for: playlist, db: db)
+                // Renumber only the rows whose position actually changes (none for an add at the
+                // bottom of a tidy lineup), then insert just the new rows. The old delete-everything-
+                // and-reinsert rewrote every member — and every index entry on it — for a single add.
+                for (offset, row) in rows.enumerated() {
+                    let newPosition = offset < insertIndex ? offset : offset + episodeUuids.count
+                    guard row.position != newPosition else { continue }
+                    try db.executeUpdate("UPDATE \(DataManager.playlistEpisodeTableName) SET episodePosition = ? WHERE id = ?", values: [newPosition, row.id])
+                }
+                try self.insertPositionRows(episodeUuids: episodeUuids, startingAt: insertIndex, for: playlist, db: db)
+
                 // Membership changed → must sync (matches `add()`; `insertIntoCustomOrder` deliberately doesn't).
                 playlist.syncStatus = SyncStatus.notSynced.rawValue
                 try db.executeUpdate("UPDATE \(DataManager.playlistsTableName) SET syncStatus = ?, playlistUpdateDate = ? WHERE uuid = ?", values: [playlist.syncStatus, Date.now, playlist.uuid])

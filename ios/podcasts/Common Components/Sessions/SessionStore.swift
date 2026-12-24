@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import PocketCastsDataModel
 import PocketCastsUtils
+import UIKit
 
 /// Fork: what feeds a session — candidates come from a podcast, a smart playlist's rules,
 /// every followed podcast (the global Inbox), or nothing (a static store). Descriptors
@@ -370,6 +371,7 @@ final class SessionStore {
     private var document = Document()
     private let queue = DispatchQueue(label: "au.com.pocketcasts.sessionstore")
     private let fileURL: URL
+    private let writer: CoalescedFileWriter
 
     static var defaultFileURL: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -379,7 +381,15 @@ final class SessionStore {
     /// `fileURL` is injectable so the decode-safety tests can point a store at a temp file.
     init(fileURL: URL = SessionStore.defaultFileURL) {
         self.fileURL = fileURL
+        writer = CoalescedFileWriter(fileURL: fileURL, label: "au.com.pocketcasts.sessionstore.io")
         load()
+    }
+
+    /// Writes any mutation still waiting for its coalesced save, synchronously. The store does this
+    /// itself when the app resigns active, enters the background or terminates; tests call it before
+    /// reading the file back.
+    func flushPendingWrites() {
+        writer.flush()
     }
 
     // MARK: - Sessions
@@ -589,17 +599,63 @@ final class SessionStore {
             deleted = document.sessions.first { $0.uuid == sessionUuid }
             document.deleteSession(uuid: sessionUuid)
         }
-        if let deleted { clearPlaybackPointerIfOrphaned(by: deleted) }
+        if let deleted { clearPlaybackPointerIfOrphaned(by: [deleted]) }
+    }
+
+    /// One remote record, as `applyRemoteBatch` takes them.
+    enum RemoteChange {
+        /// Overwrite outright (`applyRemoteUpsert`).
+        case upsert(Session)
+        /// Field-wise merge against the live row (`applyRemoteMerge`).
+        case merge(Session, localHasPendingChange: Bool)
+        /// `applyRemoteDelete`.
+        case delete(sessionUuid: String)
+    }
+
+    /// Fork: applies every record of one fetch in ONE transaction: one save, one change
+    /// notification, however many records. Each record keeps the semantics of its single-record
+    /// counterpart, and they apply in the order given. Returns, per change, what is stored for that
+    /// session afterwards (nil for a delete).
+    @discardableResult
+    func applyRemoteBatch(_ changes: [RemoteChange]) -> [Session?] {
+        guard !changes.isEmpty else { return [] }
+        var stored = [Session?]()
+        stored.reserveCapacity(changes.count)
+        var deleted = [Session]()
+        applyRemote { document in
+            for change in changes {
+                switch change {
+                case .upsert(let session):
+                    document.upsertSession(session)
+                    stored.append(session)
+                case .merge(let remote, let localHasPendingChange):
+                    let local = document.sessions.first { $0.uuid == remote.uuid }
+                    let merged = Session.merging(local: local, remote: remote, localHasPendingChange: localHasPendingChange)
+                    document.upsertSession(merged)
+                    stored.append(merged)
+                case .delete(let sessionUuid):
+                    if let existing = document.sessions.first(where: { $0.uuid == sessionUuid }) {
+                        deleted.append(existing)
+                    }
+                    document.deleteSession(uuid: sessionUuid)
+                    stored.append(nil)
+                }
+            }
+        }
+        clearPlaybackPointerIfOrphaned(by: deleted)
+        return stored
     }
 
     /// Fork: another device deleted a session. When it was the ACTIVE one, the playback pointer would
     /// otherwise keep naming a lineup that no longer exists. Checked a beat later and against the
     /// live store, so a record that was merely re-keyed or merged (its store still owned by a
     /// surviving session, possibly arriving in the same batch) doesn't drop the pointer.
-    private func clearPlaybackPointerIfOrphaned(by deleted: Session) {
+    private func clearPlaybackPointerIfOrphaned(by deleted: [Session]) {
         var candidates = Set<String>()
-        if let store = deleted.storePlaylistUuid { candidates.insert(store) }
-        if case .smartPlaylist(let feederUuid) = deleted.feeder { candidates.insert(feederUuid) }
+        for session in deleted {
+            if let store = session.storePlaylistUuid { candidates.insert(store) }
+            if case .smartPlaylist(let feederUuid) = session.feeder { candidates.insert(feederUuid) }
+        }
         guard !candidates.isEmpty else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             guard let pointer = Settings.playbackSession, candidates.contains(pointer.uuid) else { return }
@@ -653,10 +709,88 @@ final class SessionStore {
         queue.sync { SessionStoreSnapshot(document: document) }
     }
 
-    /// Called on the store queue.
+    /// Called on the store queue. Only hands the new document (a value copy) to the writer: the
+    /// JSON encode and the atomic file write happen later on the writer's own queue, once per burst
+    /// of mutations, so neither the caller nor a reader waiting on the store queue pays for them.
     private func save() {
-        guard let data = try? JSONEncoder().encode(document) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let snapshot = document
+        writer.schedule { try? JSONEncoder().encode(snapshot) }
+    }
+}
+
+/// Fork: persistence for the JSON document stores (`SessionStore`, `InboxStore`,
+/// `FilterPresetStore`). A store mutates in memory under its own queue and hands the new document
+/// here; the encode and the atomic write run on a background serial queue after a short delay, so a
+/// burst of mutations is one write.
+///
+/// Durability: whatever is pending is written synchronously when the app resigns active, enters the
+/// background or is about to terminate, when `flush()` is called, and when the writer goes away.
+/// Nothing is ever written unless a mutation asked for it, so a store whose file failed to load
+/// is not overwritten by a flush.
+final class CoalescedFileWriter {
+    private let fileURL: URL
+    private let delay: TimeInterval
+    private let ioQueue: DispatchQueue
+    private let lock = NSLock()
+    /// Produces the bytes of the newest document. Guarded by `lock`.
+    private var pendingEncode: (() -> Data?)?
+    private var writeScheduled = false
+    private var observers: [NSObjectProtocol] = []
+
+    init(fileURL: URL, label: String, delay: TimeInterval = 0.4) {
+        self.fileURL = fileURL
+        self.delay = delay
+        ioQueue = DispatchQueue(label: label, qos: .utility)
+        let names = [UIApplication.willResignActiveNotification,
+                     UIApplication.didEnterBackgroundNotification,
+                     UIApplication.willTerminateNotification]
+        for name in names {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.flush()
+            })
+        }
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        // Not through `ioQueue`: the last reference can go away on that queue (the delayed write
+        // holds one while it runs), and a sync onto the current queue would deadlock. Nothing else
+        // can be writing now, because a write in progress holds a reference.
+        writePending()
+    }
+
+    /// Replaces whatever was waiting with `encode`, and schedules a write unless one is already due.
+    /// The delay is not restarted by later calls, so a long busy stretch cannot postpone the write
+    /// forever.
+    func schedule(_ encode: @escaping () -> Data?) {
+        lock.lock()
+        pendingEncode = encode
+        let needsSchedule = !writeScheduled
+        writeScheduled = true
+        lock.unlock()
+        guard needsSchedule else { return }
+        ioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.writePending()
+        }
+    }
+
+    /// Writes what is pending, if anything, before returning.
+    func flush() {
+        ioQueue.sync { writePending() }
+    }
+
+    private func writePending() {
+        lock.lock()
+        let encode = pendingEncode
+        pendingEncode = nil
+        writeScheduled = false
+        lock.unlock()
+        guard let encode, let data = encode() else { return }
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            FileLog.shared.addMessage("CoalescedFileWriter: failed to write \(fileURL.lastPathComponent): \(error.localizedDescription)")
+        }
     }
 }
 

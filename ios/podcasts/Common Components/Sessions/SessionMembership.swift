@@ -15,6 +15,8 @@ final class SessionMembership {
 
     private let lock = NSLock()
     private var cache: Set<String>?
+    /// Bumped by every `invalidate()`, so a rebuild that started before one doesn't store its result.
+    private var generation = 0
 
     private init() {
         let center = NotificationCenter.default
@@ -32,19 +34,34 @@ final class SessionMembership {
     }
 
     /// Every episode uuid that belongs to any session's store. O(1) after the first build.
+    ///
+    /// The rebuild query runs OUTSIDE the lock, so a main-thread reader never waits behind a rebuild
+    /// on another thread — at worst two threads rebuild at once and both get a correct answer. A
+    /// result computed before an invalidation is returned to its caller but not stored.
     var inAnySession: Set<String> {
         lock.lock()
-        defer { lock.unlock() }
-        if let cache { return cache }
+        if let cache {
+            lock.unlock()
+            return cache
+        }
+        let startedAt = generation
+        lock.unlock()
+
         let stores = SessionStore.shared.sessions.compactMap(\.storePlaylistUuid)
-        let set = stores.isEmpty ? [] : DataManager.shared.playlistEpisodeUuids(forPlaylistUuids: stores)
-        cache = set
+        let set: Set<String> = stores.isEmpty ? [] : DataManager.shared.playlistEpisodeUuids(forPlaylistUuids: stores)
+
+        lock.lock()
+        if generation == startedAt {
+            cache = set
+        }
+        lock.unlock()
         return set
     }
 
     /// Drop the cache; the next `inAnySession` read rebuilds it from the stores.
     func invalidate() {
         lock.lock()
+        generation &+= 1
         cache = nil
         lock.unlock()
     }

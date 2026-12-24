@@ -29,6 +29,13 @@ final class InboxManager {
     static let capacity = 900
 
     private let sweepDebounce = Debounce(delay: 0.3)
+    /// The sweep's queries run here, not on the main thread the debounce calls back on.
+    private let sweepQueue = DispatchQueue(label: "au.com.pocketcasts.inboxmanager.sweep", qos: .utility)
+    /// Guards the manual-unseen exemption set (a read-modify-write of one defaults key), and keeps
+    /// `markUnseen` (exempt, then add) apart from the sweep's exemption hygiene (read members, drop
+    /// exemptions with no member) now that the two run on different threads: interleaved, the
+    /// hygiene would drop the exemption of an episode that is about to be added.
+    private let exemptionLock = NSRecursiveLock()
 
     /// Injectable so tests can point the bookkeeping at a temp file instead of `inbox.json`.
     let store: InboxStore
@@ -67,8 +74,9 @@ final class InboxManager {
         DataManager.shared.playlistEpisodeUuids(for: DataManager.inboxPlaylistUuid)
     }
 
+    /// One episode's membership: an index probe, not the whole membership set.
     func isUnseen(episodeUuid: String) -> Bool {
-        unseenUuids().contains(episodeUuid)
+        DataManager.shared.playlistContains(episodeUuid: episodeUuid, playlistUuid: DataManager.inboxPlaylistUuid)
     }
 
     /// The Inbox itself — every unseen episode, newest first.
@@ -131,11 +139,15 @@ final class InboxManager {
         center.addObserver(self, selector: #selector(episodeStateChanged), name: Constants.Notifications.manyEpisodesChanged, object: nil)
         center.addObserver(self, selector: #selector(episodeQueued(_:)), name: Constants.Notifications.upNextEpisodeAdded, object: nil)
         center.addObserver(self, selector: #selector(podcastDeleted(_:)), name: Constants.Notifications.podcastDeleted, object: nil)
-        // A remote seen-ledger arriving over CloudKit mutates the store; sweeping on that lets
-        // this device drop members the other device already triaged away without waiting for
+        // A remote seen-ledger arriving from the sync engine mutates the store; sweeping on that
+        // lets this device drop members the other device already triaged away without waiting for
         // the playlist sync to happen to agree. (The sweep is a no-op when nothing applies, and
         // the store skips no-op mutations, so this cannot ping-pong.)
-        center.addObserver(self, selector: #selector(episodeStateChanged), name: InboxStore.changed, object: nil)
+        //
+        // Deliberately not `InboxStore.changed`: every other store change — this device's own
+        // `markSeen`/`markUnseen`, watermark advances, the prune — cannot leave a member the sweep
+        // would remove, and each used to cost a full sweep 0.3 s later.
+        center.addObserver(self, selector: #selector(episodeStateChanged), name: InboxStore.remoteSeenMarksMerged, object: nil)
     }
 
     // MARK: - Sync import filter
@@ -252,10 +264,14 @@ final class InboxManager {
     }
 
     private func addManualUnseen(_ episodeUuids: [String]) {
+        exemptionLock.lock()
+        defer { exemptionLock.unlock() }
         UserDefaults.standard.set(Array(manualUnseenUuids().union(episodeUuids)), forKey: Self.manualUnseenKey)
     }
 
     private func clearManualUnseen(_ episodeUuids: [String]) {
+        exemptionLock.lock()
+        defer { exemptionLock.unlock() }
         let current = manualUnseenUuids()
         let remaining = current.subtracting(episodeUuids)
         guard remaining.count != current.count else { return }
@@ -290,17 +306,26 @@ final class InboxManager {
 
     /// Adds episodes to the Inbox, respecting the cap. One write, one notification.
     private func add(episodes: [Episode]) {
-        guard !episodes.isEmpty else { return }
+        if let playlist = addWithoutNotifying(episodes: episodes) {
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: playlist)
+        }
+    }
+
+    /// The write half of `add`. Returns the playlist when something was added, for the caller to
+    /// announce — `markUnseen` holds `exemptionLock` across the write, and must not hold it across
+    /// `postOnMainThread` (which blocks on the main thread when called off it).
+    private func addWithoutNotifying(episodes: [Episode]) -> EpisodeFilter? {
+        guard !episodes.isEmpty else { return nil }
         let playlist = inboxPlaylist()
 
         let existing = unseenUuids()
         var incoming = episodes.filter { !existing.contains($0.uuid) }
-        guard !incoming.isEmpty else { return }
+        guard !incoming.isEmpty else { return nil }
 
         let room = Self.capacity - existing.count
         guard room > 0 else {
             FileLog.shared.addMessage("InboxManager: Inbox is full (\(existing.count)); \(incoming.count) new episodes not offered")
-            return
+            return nil
         }
         if incoming.count > room {
             FileLog.shared.addMessage("InboxManager: Inbox near capacity; offering \(room) of \(incoming.count) new episodes")
@@ -309,9 +334,9 @@ final class InboxManager {
 
         guard DataManager.shared.add(episodes: incoming, to: playlist) else {
             FileLog.shared.addMessage("InboxManager: failed to add \(incoming.count) episodes to the Inbox")
-            return
+            return nil
         }
-        NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: playlist)
+        return playlist
     }
 
     /// Mark as seen — i.e. leave the Inbox. This is the bulk verb: ONE delete, ONE notification,
@@ -349,17 +374,27 @@ final class InboxManager {
         // synced unseen override, so another device's older seen entry can't resurrect the
         // tombstone) — otherwise the sync-import filter would fight mark-unseen forever.
         store.recordUnseen(episodeUuids: episodes.map(\.uuid))
+        // Exempt and add as one step as far as the sweep's exemption hygiene is concerned.
+        exemptionLock.lock()
         addManualUnseen(episodes.map(\.uuid))
-        add(episodes: episodes)
+        let changedPlaylist = addWithoutNotifying(episodes: episodes)
+        exemptionLock.unlock()
+        if let changedPlaylist {
+            NotificationCenter.postOnMainThread(notification: Constants.Notifications.playlistChanged, object: changedPlaylist)
+        }
     }
 
     // MARK: - Removing: the sweeps
 
     /// Bulk events (`manyEpisodesChanged`) carry no uuid, so the only honest response is to
     /// re-check the whole Inbox. Debounced, and done as one query plus one delete.
+    ///
+    /// The debounce calls back on the main thread; the sweep itself (two queries and a Set over the
+    /// seen-ledger) runs on `sweepQueue`. What it removes goes through `markSeen`, which posts its
+    /// notifications on the main thread.
     @objc private func episodeStateChanged() {
         sweepDebounce.call { [weak self] in
-            self?.sweep()
+            self?.sweepQueue.async { self?.sweep() }
         }
     }
 
@@ -376,18 +411,20 @@ final class InboxManager {
     /// through the Inbox. If the sweep treated "is in Up Next" as decided, it would strip their
     /// dots the next time anything at all changed.
     func sweep() {
-        let members = unseenUuids()
-
         // Exemption hygiene: incoming server deletes (`rawDeleteEpisodes` in the sync import)
         // bypass `markSeen`, so an exemption whose episode has already left the Inbox would
         // otherwise linger forever — and silently shield the episode from the progress rule
         // if it ever came back. An exemption only means anything while its episode is a
         // member, so drop the rest. (An episode markUnseen just re-added IS a member here,
-        // so its fresh exemption survives.)
+        // so its fresh exemption survives — the lock keeps a `markUnseen` on another thread from
+        // being caught between exempting and adding.)
+        exemptionLock.lock()
+        let members = unseenUuids()
         let staleExemptions = manualUnseenUuids().subtracting(members)
         if !staleExemptions.isEmpty {
             clearManualUnseen(Array(staleExemptions))
         }
+        exemptionLock.unlock()
 
         let decided = DataManager.shared.findEpisodesWhere(
             customWhere: """

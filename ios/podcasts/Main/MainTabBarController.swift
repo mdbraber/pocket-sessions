@@ -34,6 +34,14 @@ class MainTabBarController: UITabBarController, NavigationProtocol {
     /// when the queue actually changes (not on every refresh notification).
     private var previousUpNextCount: Int?
 
+    /// Fork: several notifications fire per queue or session change; one count per main-loop turn
+    /// answers them all. Main thread only.
+    private var upNextBadgeRefreshScheduled = false
+
+    /// Counts for the Queue tab are worked out here, in order, so a slow one can't land after a
+    /// newer one.
+    private let upNextBadgeQueue = DispatchQueue(label: "au.com.shiftyjelly.pocketcasts.upNextTabBadge", qos: .utility)
+
     /// Keeps the account-creation modal off the same launch that just showed initial onboarding.
     private var didPresentInitialOnboardingThisLaunch = false
 
@@ -1365,20 +1373,60 @@ private extension MainTabBarController {
 
 extension MainTabBarController {
     @objc func refreshUpNextTabBadge() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.refreshUpNextTabBadge() }
+            return
+        }
         // Fork: the tab is always "Queue"; the Up Next / Session worlds live inside it as the
         // bottom switcher, so the tab name no longer follows which world is playing.
-        let activeSession = Settings.playbackSession
         upNextTabBarItem.title = L10n.tabQueue
 
         guard #available(iOS 26.0, *) else { return }
 
-        // Clamping lives in `composeUpNextTabImage`; track the true count here.
-        let count: Int
-        if let activeSession {
-            count = activeSession.remainingEpisodes(excluding: nil).count
-        } else {
-            count = PlaybackManager.shared.queue.upNextCount()
+        // Coalesce: a single change posts several of the observed notifications in one turn.
+        guard !upNextBadgeRefreshScheduled else { return }
+        upNextBadgeRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.upNextBadgeRefreshScheduled = false
+            let activeSession = Settings.playbackSession
+            // The count reads the database (a session's can load its whole lineup): off main.
+            self.upNextBadgeQueue.async { [weak self] in
+                let count = MainTabBarController.upNextTabCount(activeSession: activeSession)
+                DispatchQueue.main.async {
+                    if #available(iOS 26.0, *) { self?.applyUpNextTabCount(count) }
+                }
+            }
         }
+    }
+
+    /// The Queue tab's number: what's left of the active session, else the Up Next count.
+    ///
+    /// A session's count is `remainingEpisodes(excluding: nil).count` — its list as
+    /// `EpisodesDataManager.orderedEpisodes(for:)` gives it, minus played and archived. For a
+    /// MANUAL playlist that list is the playlist's members (capped at `maxFilterItems`), so a count
+    /// query answers the same question without loading them. A podcast, a smart playlist (its list
+    /// is its rules, not its position rows), a missing playlist and an over-long manual one keep
+    /// the full computation.
+    nonisolated private static func upNextTabCount(activeSession: PlaybackSession?) -> Int {
+        guard let activeSession else {
+            return PlaybackManager.shared.queue.upNextCount()
+        }
+        switch activeSession.type {
+        case .playlist, .smartPlaylist:
+            if let playlist = DataManager.shared.findPlaylist(uuid: activeSession.uuid), playlist.manual,
+               (DataManager.shared.playlistRowCounts(forPlaylistUuids: [playlist.uuid])[playlist.uuid] ?? 0) <= Constants.Limits.maxFilterItems {
+                return DataManager.shared.unfinishedEpisodeCount(inPlaylistUuid: playlist.uuid)
+            }
+        case .podcast:
+            break
+        }
+        return activeSession.remainingEpisodes(excluding: nil).count
+    }
+
+    @available(iOS 26.0, *)
+    private func applyUpNextTabCount(_ count: Int) {
+        // Clamping lives in `composeUpNextTabImage`; track the true count here.
         let previous = previousUpNextCount
         previousUpNextCount = count
 

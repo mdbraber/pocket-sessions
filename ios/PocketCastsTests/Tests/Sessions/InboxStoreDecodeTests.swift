@@ -54,6 +54,7 @@ final class InboxStoreDecodeTests: XCTestCase {
         let written = InboxStore(fileURL: fileURL)
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         written.advanceOfferedThrough(["pod-1": date])
+        written.flushPendingWrites() // saves are coalesced and written in the background
 
         XCTAssertEqual(InboxStore(fileURL: fileURL).offeredThrough(podcastUuid: "pod-1"), date)
     }
@@ -115,6 +116,7 @@ final class InboxStoreDecodeTests: XCTestCase {
         written.recordSeen(episodeUuids: ["seen-one"])
         written.recordSeen(episodeUuids: ["toggled"])
         written.recordUnseen(episodeUuids: ["toggled"])
+        written.flushPendingWrites()
 
         let reloaded = InboxStore(fileURL: fileURL)
 
@@ -170,6 +172,7 @@ final class InboxStoreDecodeTests: XCTestCase {
         let store = InboxStore(fileURL: fileURL)
 
         store.pruneSeen(olderThan: Date().addingTimeInterval(-InboxStore.seenRetention))
+        store.flushPendingWrites()
 
         XCTAssertEqual(store.seenUuids(), ["recent"], "the ancient entries must be gone, the recent one kept")
         XCTAssertFalse(InboxStore(fileURL: fileURL).isSeen("ancient"), "…and the prune must persist")

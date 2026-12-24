@@ -100,6 +100,7 @@ enum TriageTabSort {
 
     static func setOrder(_ order: EpisodeOrder, pageUuid: String) {
         UserDefaults.standard.set(order.rawValue, forKey: key(pageUuid))
+        ForkSettingsSync.shared.noteLocalKey(key(pageUuid))
     }
 
     static func isNonDefault(pageUuid: String) -> Bool {

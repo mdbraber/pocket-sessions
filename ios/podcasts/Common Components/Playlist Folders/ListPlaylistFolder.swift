@@ -6,10 +6,14 @@ import PocketCastsDataModel
 class ListPlaylistFolder: ListPlaylist {
     let folder: PlaylistFolder
     let count: Int
+    /// The artwork slots of the folder's tile, worked out by the reload that built this row (it
+    /// takes queries) so neither the list cell nor the grid has to look them up while drawing.
+    let previewPodcastUuids: [String]
 
-    init(folder: PlaylistFolder, count: Int) {
+    init(folder: PlaylistFolder, count: Int, previewPodcastUuids: [String] = []) {
         self.folder = folder
         self.count = count
+        self.previewPodcastUuids = previewPodcastUuids
         let sentinel = EpisodeFilter()
         sentinel.uuid = "playlist-folder-\(folder.uuid)"
         sentinel.playlistName = folder.name
@@ -26,6 +30,6 @@ class ListPlaylistFolder: ListPlaylist {
 
     override func handleIsEqual(_ otherItem: ListItem) -> Bool {
         guard let rhs = otherItem as? ListPlaylistFolder else { return false }
-        return folder == rhs.folder && count == rhs.count
+        return folder == rhs.folder && count == rhs.count && previewPodcastUuids == rhs.previewPodcastUuids
     }
 }

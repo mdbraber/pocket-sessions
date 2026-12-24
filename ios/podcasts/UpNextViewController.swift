@@ -225,6 +225,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
 
     /// Fork: set while a coalesced SessionStore.changed repaint is queued (see `sessionStoreDidChange`).
     var sessionStoreRepaintScheduled = false
+    /// Fork: a change arrived while the screen was off screen; the next appearance reloads.
+    var staleWhileHidden = false
 
     /// True while a drag is in progress — the active (playing) row drops its accent box for the
     /// duration so the list reads uniform while reordering. Cleared in `dragSessionDidEnd`.
@@ -253,6 +255,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// Fork: the browsed session's store members (played ones included) — the Episodes tab's
     /// "already in this session" badge and swipe choice.
     var sessionBrowseMemberUuids: Set<String> = []
+    /// The Inbox's members, for the Episodes tab's unseen dots (see `refreshSessionBrowse`).
+    var sessionBrowseUnseenUuids: Set<String> = []
 
     /// Fork: the Session tab's lineup narrowed by its preset (nil when the preset lets everything
     /// through). `sessionEpisodes` stays the whole tail — moves index into it.
@@ -1203,8 +1207,15 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         // The info line always covers the FULL session (including the currently-playing episode), so
         // the current session's line reads the same "N episodes · time left" as every other session's
         // — even though that episode is shown as the now-playing card rather than a list row.
-        let remainingEpisodes = session.remainingEpisodes(excluding: nil)
-        let totalDuration = remainingEpisodes.reduce(0.0) { $0 + max(0, $1.duration - $1.playedUpTo) }
+        // The lineup `refreshSessionState` loaded for the rows, not a second read of it. While the
+        // session's own episode is playing, its time left comes from the player, so the line can
+        // tick every second without touching the database.
+        let remainingEpisodes = sessionRemainingEpisodes ?? session.remainingEpisodes(excluding: nil)
+        let playing = browsingActiveSession && PlaybackManager.shared.currentEpisodeIsSessionSourced ? PlaybackManager.shared.currentEpisode : nil
+        let totalDuration = remainingEpisodes.reduce(0.0) { total, episode in
+            let playedUpTo = episode.uuid == playing?.uuid ? PlaybackManager.shared.currentTime : episode.playedUpTo
+            return total + max(0, episode.duration - playedUpTo)
+        }
         // Same strings as the stock Up Next counts line, so the two worlds read alike.
         let time = TimeFormatter.shared.multipleUnitFormattedShortTime(time: totalDuration)
         let count = remainingEpisodes.count
@@ -1348,7 +1359,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
 
     @objc func sessionPlaybackProgressed() {
         // Only the lineup of the session that's actually sounding has a ticking line.
-        guard browsingActiveSession, !Settings.playbackSessionPaused else { return }
+        guard isOnScreen, displayedWorld == .session, !showingSessionList, !showingSessionBrowse,
+              browsingActiveSession, !Settings.playbackSessionPaused else { return }
         sessionMetaLabel.text = sessionMetaText()
     }
 
@@ -1365,6 +1377,10 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// Session details backing: the browsed session's remaining episodes BELOW its pinned current
     /// (`sessionCurrentEpisode`), never including it, so tail indices map cleanly onto reorder math.
     var sessionEpisodes: [BaseEpisode]?
+
+    /// The browsed session's unfinished episodes INCLUDING its current one, as loaded by the last
+    /// `refreshSessionState` — what the counts line sums, so it doesn't re-read the lineup.
+    var sessionRemainingEpisodes: [BaseEpisode]?
 
     /// Session details backing: the pinned current episode (the active session's now-playing/paused
     /// episode, or a browsed non-active session's next-up). Surfaced via `lineupHeadEpisode`.
@@ -1384,7 +1400,25 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         // On the Episodes tab the "tail" is the browse list, so the lineup search filters it too.
         if showingSessionBrowse { return sessionBrowseEpisodes }
         if displayedWorld == .session { return sessionLineupFilteredEpisodes ?? sessionEpisodes ?? [] }
-        return Array(PlaybackManager.shared.queue.allEpisodes(includeNowPlaying: false).dropFirst(upNextListOffset))
+        return Array(upNextQueueTail().dropFirst(upNextListOffset))
+    }
+
+    /// The queue below its now-playing episode, loaded once per reload rather than on every access:
+    /// `cellForRowAt` and `numberOfRowsInSection` both read the tail, and each read used to load
+    /// every queued episode from the database. Dropped on `reloadTable` and whenever the queue
+    /// reports a change (`PlaybackQueue.generation`); the short lifetime bounds how stale an
+    /// episode's own fields (progress, download state) can be while scrolling between reloads.
+    private func upNextQueueTail() -> [BaseEpisode] {
+        let generation = PlaybackManager.shared.queue.generation
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = upNextTailCache, cached.generation == generation, now - cached.loadedAt < 1 { return cached.episodes }
+        let episodes = PlaybackManager.shared.queue.allEpisodes(includeNowPlaying: false)
+        upNextTailCache = (generation, now, episodes)
+        return episodes
+    }
+
+    func invalidateUpNextTailCache() {
+        upNextTailCache = nil
     }
 
     /// Fork: the lineup episode search (Session details / Up Next details). Filters the tail by
@@ -1670,8 +1704,8 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.playbackEnded, object: nil)
         // The chooser's Playing marker tracks actual audio, so it has to redraw when
         // playback starts or pauses — priming a session alone never lights it up.
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionPlayStateChanged), name: Constants.Notifications.playbackStarted, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionPlayStateChanged), name: Constants.Notifications.playbackPaused, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(setNeedsSessionRepaint), name: Constants.Notifications.playbackStarted, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(setNeedsSessionRepaint), name: Constants.Notifications.playbackPaused, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.upNextQueueChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.upNextEpisodeAdded, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(upNextChanged), name: Constants.Notifications.upNextEpisodeRemoved, object: nil)
@@ -1848,6 +1882,9 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         updateNavBarButtons()
         setupActionButtonsIfNecessary()
         themeDidChange()
+        // Changes that arrived while the screen was hidden were only noted (see
+        // `setNeedsSessionRepaint`); bring the content up to date before it shows.
+        if staleWhileHidden { reloadTable() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -1974,18 +2011,40 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// last-played stamp on every play) and reloads fully when sessions came or went. A drag in
     /// flight is left alone; its end reloads anyway.
     @objc private func sessionStoreDidChange() {
+        setNeedsSessionRepaint()
+    }
+
+    /// Fork: every notification that can change what the session world shows (play/pause, the
+    /// playback pointer, a playlist or queue change, the session store) lands here. One user action
+    /// posts several of them, and each used to rebuild every session row from the database on its
+    /// own. They now collapse into ONE refresh per runloop turn. While the screen is not in a
+    /// window nothing is rebuilt at all: it is marked stale and refreshed when it next appears.
+    @objc func setNeedsSessionRepaint() {
+        guard isOnScreen else {
+            staleWhileHidden = true
+            return
+        }
         guard !sessionStoreRepaintScheduled else { return }
         sessionStoreRepaintScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.sessionStoreRepaintScheduled = false
+            // A full reload already queued for this turn covers everything a repaint would do.
+            guard !self.reloadScheduled else { return }
+            // A drag in flight is left alone; its end reloads anyway.
             guard !self.activeBoxSuppressed else { return }
-            if self.showingSessionList {
+            if self.displayedWorld == .session {
                 self.sessionPlayStateChanged()
             } else {
                 self.setNeedsReload()
             }
         }
+    }
+
+    /// Whether the screen is actually showing. The tab's controller (and the player's) stays alive
+    /// off screen, where rebuilding on every playback notification is pure waste.
+    var isOnScreen: Bool {
+        viewIfLoaded?.window != nil
     }
 
     // MARK: - Session chooser controls (fork)
@@ -2386,11 +2445,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         // In the session world, play/pause/switch keeps the SAME set of sessions, so repaint IN PLACE
         // (sessionPlayStateChanged decides in-place vs full) rather than a full reloadData that flashes
         // every row and briefly shows stale playing icons. Elsewhere, a coalesced reload.
-        if displayedWorld == .session {
-            sessionPlayStateChanged()
-        } else {
-            setNeedsReload()
-        }
+        setNeedsSessionRepaint()
     }
 
     /// Recomputes the active session's remaining episodes and snaps the pill switcher
@@ -2399,24 +2454,14 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     /// session). Cached so the search box can re-filter it in place without rebuilding from the DB.
     private var lastSessionSource: [SessionListRow] = []
 
+    private var upNextTailCache: (generation: Int, loadedAt: CFAbsoluteTime, episodes: [BaseEpisode])?
+
     func refreshSessionState() {
         // Only the session world shows the chooser + a session lineup; in the Up Next world none of
         // this is visible, so skip the O(sessions) DB rebuild entirely (a queue action like removing
         // the playing episode was paying for a full session-list rebuild on every reload). It's
         // recomputed when you switch back into the session world.
         guard displayedWorld == .session else { return }
-
-        // Fork: the session list is [Up Next, current session, ...pool]. Up Next is always row 0.
-        // Row 1 is the "current" session — the one playing, else the last one opened/played, else the
-        // top of the sorted order. The pool below is every other session in the ⋯ menu's Sort By order
-        // (Manual = the synced drag order, `sortIndex`), under Group By headings when grouped.
-        //
-        // The expensive part — building the source from the DB — happens here; deriving the displayed
-        // rows (current extraction + search filter) is cheap and factored out so a search keystroke
-        // can reuse the cached source (see `applySessionSearch`).
-        let all = SessionListRows.current(sort: Settings.sessionListSort(), filters: .unfiltered)
-        lastSessionSource = all
-        deriveSessionListRows(from: all)
 
         // A browsed session whose store went away (deleted while it was open) stops being
         // browsable — fall back to the active session, or to the chooser.
@@ -2433,6 +2478,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
             // "now playing", so there's no card, the search sits at the very top, and sorting applies
             // to the whole list.
             let remaining = session.remainingEpisodes(excluding: nil)
+            sessionRemainingEpisodes = remaining
             if browsingActiveSession {
                 // The card is the episode the session resumes (and is playing), the same one the
                 // chooser row and resume use — not merely the lineup's first row, which an insert
@@ -2447,12 +2493,29 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
         } else {
             sessionEpisodes = nil
             sessionCurrentEpisode = nil
+            sessionRemainingEpisodes = nil
             sessionInboxCount = 0
             // Nothing browsed and nothing active — the Session world is the chooser.
             sessionLevel = .list
         }
         refreshSessionBrowse()
         refreshSessionLineupFilter()
+
+        // The chooser's rows cost one lineup read per session, so they are only built while the
+        // chooser is what's showing. Every way back to it (`exitToSessionList`, the fallback just
+        // above) runs through here, so a lineup never leaves stale rows behind for it.
+        guard showingSessionList else { return }
+        // Fork: the session list is [Up Next, current session, ...pool]. Up Next is always row 0.
+        // Row 1 is the "current" session — the one playing, else the last one opened/played, else the
+        // top of the sorted order. The pool below is every other session in the ⋯ menu's Sort By order
+        // (Manual = the synced drag order, `sortIndex`), under Group By headings when grouped.
+        //
+        // The expensive part — building the source from the DB — happens here; deriving the displayed
+        // rows (current extraction + search filter) is cheap and factored out so a search keystroke
+        // can reuse the cached source (see `applySessionSearch`).
+        let all = SessionListRows.current(sort: Settings.sessionListSort(), filters: .unfiltered)
+        lastSessionSource = all
+        deriveSessionListRows(from: all)
     }
 
     static let upNextListRowUuid = "fork-up-next-list-row"
@@ -2589,6 +2652,7 @@ class UpNextViewController: UIViewController, UIGestureRecognizerDelegate, Filte
     }
 
     @objc func updateTimeRemainingLabel() {
+        guard isOnScreen else { return }
         // Counts cover what's still to come — the playing episode isn't included,
         // so the line doesn't need to tick with playback.
         remainingLabel.text = queueCountsText(includeNowPlaying: false)

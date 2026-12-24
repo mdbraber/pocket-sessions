@@ -277,8 +277,22 @@ enum LineupSort {
         schedule(SessionStore.shared.sessions)
     }
 
-    /// Coalesced onto the next main-loop turn: one add fires several notifications.
+    /// Arranging reads a whole lineup and may rewrite it, so the notification-driven passes run
+    /// here, one at a time, off the main thread.
+    private static let arrangeQueue = DispatchQueue(label: "au.com.shiftyjelly.pocketcasts.lineupSort", qos: .utility)
+
+    /// The order last written per store by a background pass, and how many passes in a row wrote
+    /// it. Only touched on `arrangeQueue`. See `arrange`.
+    private static var repeatedWrites = [String: (target: [String], count: Int)]()
+    private static let maxRepeatedWrites = 2
+
+    /// Coalesced onto the next main-loop turn: one add fires several notifications. The arranging
+    /// itself then happens on `arrangeQueue`.
     private static func schedule(_ sessions: [Session]) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { schedule(sessions) }
+            return
+        }
         let arranged = sessions.filter { !$0.lineupIsManual }
         guard !arranged.isEmpty else { return }
         pendingSessionUuids.formUnion(arranged.map(\.uuid))
@@ -288,27 +302,68 @@ enum LineupSort {
             flushScheduled = false
             let uuids = pendingSessionUuids
             pendingSessionUuids.removeAll()
-            for uuid in uuids {
-                if let session = SessionStore.shared.session(uuid: uuid) { keepArranged(session) }
+            arrangeQueue.async {
+                for uuid in uuids {
+                    if let session = SessionStore.shared.session(uuid: uuid) { arrange(session, inBackground: true) }
+                }
             }
         }
     }
 
     /// Lays an arranged session's store out in its arrangement, if it isn't already. A no-op for
     /// Manual — and when the order already holds, which is what stops its own write from looping.
+    ///
+    /// Synchronous: for a change the user just made from a menu, where the caller reloads next.
     static func keepArranged(_ session: Session) {
+        arrange(session, inBackground: false)
+    }
+
+    /// One query for the store's members, one for their episodes; writes (and so posts
+    /// `playlistChanged`, on the main thread) only when the order actually differs.
+    ///
+    /// The write's own `playlistChanged` brings a background pass straight back here. Normally it
+    /// finds the order holds and stops. Should an arrangement ever fail to settle (the written
+    /// order not reading back as written), the same target is written at most `maxRepeatedWrites`
+    /// times in a row before the pass stands down, so the echo cannot become a loop.
+    private static func arrange(_ session: Session, inBackground: Bool) {
         guard !session.lineupIsManual,
               let storeUuid = session.storePlaylistUuid,
               let store = DataManager.shared.findPlaylist(uuid: storeUuid) else { return }
-        let current = DataManager.shared.positionedEpisodeUuids(for: store)
-        let episodes = current.compactMap { DataManager.shared.findBaseEpisode(uuid: $0) }
+        let current = DataManager.shared.positionedEpisodeUuids(forPlaylistUuid: storeUuid)
+        guard current.count > 1 else { return }
+        let found = DataManager.shared.findEpisodes(uuids: current)
+        // Uploaded files live in another table; they are rare in a lineup, so look up only those.
+        let episodes: [BaseEpisode] = current.compactMap { uuid -> BaseEpisode? in
+            if let episode = found[uuid] { return episode }
+            return DataManager.shared.findBaseEpisode(uuid: uuid)
+        }
         guard episodes.count > 1 else { return }
         let ordered = arranged(episodes, sort: session.lineupSortOrder, groupBy: session.lineupGrouping,
                                groupsReversed: session.lineupGroupReversed,
                                pinning: LineupReorder.pinnedEpisodeUuid(forPlaylistUuid: storeUuid))
         // Compare against the rows we could arrange: an unresolvable row keeps its place at the end.
-        let found = Set(ordered)
-        guard ordered != current.filter(found.contains) else { return }
+        let resolved = Set(ordered)
+        guard ordered != current.filter(resolved.contains) else {
+            if inBackground { repeatedWrites[storeUuid] = nil }
+            return
+        }
+
+        if inBackground {
+            // The user may have gone Manual (a drag) or re-arranged while this pass was working:
+            // their newer choice wins, and its own notification brings a fresh pass.
+            guard let latest = SessionStore.shared.session(uuid: session.uuid),
+                  latest.lineupSort == session.lineupSort,
+                  latest.lineupGroupBy == session.lineupGroupBy,
+                  latest.lineupGroupReversed == session.lineupGroupReversed else { return }
+
+            let previous = repeatedWrites[storeUuid]
+            let count = previous?.target == ordered ? (previous?.count ?? 0) + 1 : 1
+            guard count <= maxRepeatedWrites else {
+                FileLog.shared.addMessage("LineupSort: store \(storeUuid) did not settle into its arrangement after \(maxRepeatedWrites) writes; standing down")
+                return
+            }
+            repeatedWrites[storeUuid] = (target: ordered, count: count)
+        }
         LineupReorder.write(ordered, to: store)
     }
 }

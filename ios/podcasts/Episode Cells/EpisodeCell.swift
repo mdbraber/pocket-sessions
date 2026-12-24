@@ -109,43 +109,55 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
     /// Up Next now-playing card — trailing side, vertically centered, just before the action
     /// button. Purely a marker: the episode stays in the list (unlike the Up Next tab, which
     /// pulls the playing episode onto a dedicated Now Playing card).
-    private lazy var nowPlayingIndicator: NowPlayingIndicatorView = {
+    ///
+    /// Nil until a row first needs it: `setNowPlaying(false)` runs for every cell (on populate and
+    /// on reuse), and creating the view — with its notification observers — for rows that never
+    /// play would cost every cell in every list.
+    private var nowPlayingIndicator: NowPlayingIndicatorView?
+
+    private func makeNowPlayingIndicator() -> NowPlayingIndicatorView {
         let view = NowPlayingIndicatorView()
         view.translatesAutoresizingMaskIntoConstraints = false
         view.setContentHuggingPriority(.required, for: .horizontal)
         view.setContentCompressionResistancePriority(.required, for: .horizontal)
         return view
-    }()
+    }
 
     private func setNowPlaying(_ nowPlaying: Bool) {
-        if nowPlaying, nowPlayingIndicator.superview == nil {
+        // Gap between the text block and the equalizer — only while the equalizer is shown, so
+        // normal rows keep the text flush against the action button.
+        if let stack = actionButton.superview as? UIStackView {
+            stack.setCustomSpacing(nowPlaying ? 12 : 0, after: contentStackView)
+        }
+        isNowPlayingRow = nowPlaying
+
+        // A row that isn't playing and has never shown the equalizer has nothing to update.
+        guard nowPlaying || nowPlayingIndicator != nil else { return }
+        let indicator = nowPlayingIndicator ?? makeNowPlayingIndicator()
+        nowPlayingIndicator = indicator
+
+        if nowPlaying, indicator.superview == nil {
             // Match the Up Next now-playing card: the equalizer sits on the trailing side, vertically
             // centered, just before the action button. Inserting it as a MEMBER of the main
             // (center-aligned) stack — rather than floating it — makes the stack reserve its width so
             // the title/info text shrinks to fit instead of running underneath it.
             if let stack = actionButton.superview as? UIStackView,
                let index = stack.arrangedSubviews.firstIndex(of: actionButton) {
-                stack.insertArrangedSubview(nowPlayingIndicator, at: index)
-                stack.setCustomSpacing(Self.equalizerToButtonGap, after: nowPlayingIndicator)
+                stack.insertArrangedSubview(indicator, at: index)
+                stack.setCustomSpacing(Self.equalizerToButtonGap, after: indicator)
             } else {
-                contentView.addSubview(nowPlayingIndicator)
+                contentView.addSubview(indicator)
                 NSLayoutConstraint.activate([
-                    nowPlayingIndicator.trailingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: -Self.equalizerToButtonGap),
-                    nowPlayingIndicator.centerYAnchor.constraint(equalTo: actionButton.centerYAnchor)
+                    indicator.trailingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: -Self.equalizerToButtonGap),
+                    indicator.centerYAnchor.constraint(equalTo: actionButton.centerYAnchor)
                 ])
             }
         }
-        // Gap between the text block and the equalizer — only while the equalizer is shown, so
-        // normal rows keep the text flush against the action button.
-        if let stack = actionButton.superview as? UIStackView {
-            stack.setCustomSpacing(nowPlaying ? 12 : 0, after: contentStackView)
-        }
         // Green when the episode plays as part of a session, blue when it plays from Up Next.
-        nowPlayingIndicator.color = PlaybackManager.shared.currentEpisodeIsSessionSourced ? ThemeColor.support02() : ThemeColor.support01()
-        isNowPlayingRow = nowPlaying
+        indicator.color = PlaybackManager.shared.currentEpisodeIsSessionSourced ? ThemeColor.support02() : ThemeColor.support01()
         // Hidden in multi-select: the select circle on the left shifts the row and the (hidden) action
         // button collapses, which otherwise flings the equalizer to the far-right edge.
-        nowPlayingIndicator.isHidden = !nowPlaying || shouldShowSelect
+        indicator.isHidden = !nowPlaying || shouldShowSelect
     }
 
     /// Fork: whether this row is the currently-playing one (drives the equalizer, hidden in select).
@@ -373,7 +385,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         } else {
             showTick = false
         }
-        accessibilityLabel = labelForAccessibility(episode: episode)
+        setNeedsAccessibilityLabelUpdate()
     }
 
     private var enclosingTableView: UITableView? {
@@ -426,7 +438,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         }
         // Keep the now-playing equalizer hidden while the select control is shown (see setNowPlaying).
         let equalizerHidden = !isNowPlayingRow || selectVisible
-        if nowPlayingIndicator.isHidden != equalizerHidden {
+        if let nowPlayingIndicator, nowPlayingIndicator.isHidden != equalizerHidden {
             nowPlayingIndicator.isHidden = equalizerHidden
         }
     }
@@ -584,7 +596,31 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         updateMultiSelectAppearance()
 
         isAccessibilityElement = true
-        accessibilityLabel = labelForAccessibility(episode: episode)
+        setNeedsAccessibilityLabelUpdate()
+    }
+
+    /// Fork: the spoken label is built from most of what the row shows — and checks the disk for the
+    /// download — while one configure changes those inputs several times over (populate, then the
+    /// session badge, then the Inbox dot). So the setters only mark it stale; it is built once,
+    /// when it is next read.
+    private var accessibilityLabelIsStale = false
+
+    private func setNeedsAccessibilityLabelUpdate() {
+        accessibilityLabelIsStale = true
+    }
+
+    override var accessibilityLabel: String? {
+        get {
+            if accessibilityLabelIsStale {
+                accessibilityLabelIsStale = false
+                super.accessibilityLabel = labelForAccessibility(episode: episode)
+            }
+            return super.accessibilityLabel
+        }
+        set {
+            accessibilityLabelIsStale = false
+            super.accessibilityLabel = newValue
+        }
     }
 
     private func labelForAccessibility(episode: BaseEpisode?) -> String {
@@ -916,7 +952,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         sessionIndicator.isHidden = !state.isVisible
 
         sessionIndicatorState = state
-        accessibilityLabel = labelForAccessibility(episode: episode)
+        setNeedsAccessibilityLabelUpdate()
     }
 
     /// Fork: the unread dot — this episode is in the Inbox, i.e. you haven't looked at it yet.
@@ -983,7 +1019,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
         unseenIndicator.isHidden = !visible
 
         unseenIndicatorVisible = visible
-        accessibilityLabel = labelForAccessibility(episode: episode)
+        setNeedsAccessibilityLabelUpdate()
     }
 
     override func prepareForReuse() {
@@ -1036,7 +1072,7 @@ class EpisodeCell: ThemeableSwipeCell, MainEpisodeActionViewDelegate {
             selectTickImageView.isHidden = !showTick
             selectCircleView.layer.borderWidth = showTick ? 0 : 2
             selectView.accessibilityLabel = showTick ? L10n.accessibilityDeselectEpisode : L10n.accessibilitySelectEpisode
-            accessibilityLabel = labelForAccessibility(episode: episode)
+            setNeedsAccessibilityLabelUpdate()
             style = showTick ? .primaryUi02Selected : .primaryUi02
             updateColor()
         }

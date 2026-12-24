@@ -66,14 +66,15 @@ final class SessionServerSync {
         // Silent pushes need no user permission — register unconditionally so the
         // server can wake this device; the token arrives via the AppDelegate.
         // Push delivery to a foregrounded app is best-effort (and flaky on the
-        // simulator), so a light poll keeps an open app mirroring within seconds —
-        // the fetch is a no-op whenever the cursor hasn't moved.
+        // simulator), so a poll backs it up. The timer only ticks; `pollIfDue` decides whether
+        // a request is actually due (every few minutes normally, every tick in a fast stretch).
         DispatchQueue.main.async { [weak self] in
             UIApplication.shared.registerForRemoteNotifications()
-            Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: Self.fastPollInterval, repeats: true) { [weak self] _ in
                 guard UIApplication.shared.applicationState == .active else { return }
-                self?.queue.async { self?.fetch() }
+                self?.queue.async { self?.pollIfDue() }
             }
+            timer.tolerance = 5
         }
 
         // Foreground → catch up; PC sync completed → nudge the server (wakes other
@@ -93,9 +94,53 @@ final class SessionServerSync {
         NotificationCenter.default.addObserver(self, selector: #selector(playbackDidPause), name: Constants.Notifications.playbackPaused, object: nil)
     }
 
+    // MARK: - Poll back-off
+
+    /// The poll used to be a request every 20 s for as long as the app was in front. A silent push,
+    /// become-active and the fetch after every upload already cover the normal cases, so the poll
+    /// is now only a safety net: every `slowPollInterval`, counted from the last fetch of ANY kind.
+    /// It runs at the old pace only where the push can't be relied on: when this device has no APNs
+    /// token (registration failed or hasn't answered — always the case on the simulator), and for a
+    /// short stretch after a local upload, when another device is most likely to answer.
+    private static let fastPollInterval: TimeInterval = 20
+    private static let slowPollInterval: TimeInterval = 5 * 60
+    private static let fastPollStretch: TimeInterval = 2 * 60
+    /// Both on `queue`.
+    private var lastFetchStartedAt = Date.distantPast
+    private var fastPollUntil = Date.distantPast
+
+    /// Must be called on `queue`.
+    private func pollIfDue() {
+        let now = Date()
+        let fast = now < fastPollUntil || Settings.sessionAPNSToken == nil
+        let interval = fast ? Self.fastPollInterval : Self.slowPollInterval
+        // The slack absorbs the timer's tolerance, so a fast stretch really polls every tick.
+        guard now.timeIntervalSince(lastFetchStartedAt) >= interval - 6 else { return }
+        fetch()
+    }
+
+    // MARK: - Pause nudges
+
+    /// At most one pause nudge per this many seconds. A pause inside the window is not dropped:
+    /// one nudge goes out when the window ends, so the last position still reaches the others.
+    private static let pauseNudgeMinInterval: TimeInterval = 45
+    /// Both on `queue`.
+    private var lastPauseNudgeAt = Date.distantPast
+    private var pauseNudgeScheduled = false
+
     @objc private func playbackDidPause() {
-        // Give the position upload a beat to land before waking the others.
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.postNudge() }
+        queue.async { [weak self] in
+            guard let self, !self.pauseNudgeScheduled else { return }
+            self.pauseNudgeScheduled = true
+            // Give the position upload a beat to land before waking the others.
+            let untilWindowEnds = Self.pauseNudgeMinInterval - Date().timeIntervalSince(self.lastPauseNudgeAt)
+            self.queue.asyncAfter(deadline: .now() + max(3, untilWindowEnds)) { [weak self] in
+                guard let self else { return }
+                self.pauseNudgeScheduled = false
+                self.lastPauseNudgeAt = Date()
+                self.postNudge()
+            }
+        }
     }
 
     @objc private func playbackStateChanged() {
@@ -204,8 +249,25 @@ final class SessionServerSync {
         }
     }
 
+    /// `podcastUpdated` fires once per podcast a sync touches, and the fingerprint needs the whole
+    /// podcast table — so mark it dirty and compute once, a few seconds after the first of a burst.
+    /// Guarded by `notifyTogglesLock` (the notification arrives on whichever thread posted it).
+    private var notifyTogglesCheckScheduled = false
+    private let notifyTogglesLock = NSLock()
+
     @objc private func podcastUpdated() {
-        queue.async { [weak self] in self?.pushNotifyTogglesIfChanged() }
+        notifyTogglesLock.lock()
+        let alreadyScheduled = notifyTogglesCheckScheduled
+        notifyTogglesCheckScheduled = true
+        notifyTogglesLock.unlock()
+        guard !alreadyScheduled else { return }
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self else { return }
+            self.notifyTogglesLock.lock()
+            self.notifyTogglesCheckScheduled = false
+            self.notifyTogglesLock.unlock()
+            self.pushNotifyTogglesIfChanged()
+        }
     }
 
     /// Reports this device's per-podcast notification toggles (Podcast.pushEnabled)
@@ -247,9 +309,51 @@ final class SessionServerSync {
         queue.async { [weak self] in self?.registerDevice() }
     }
 
+    /// Both on `queue`. While a push-driven fetch is outstanding, a nudge it sees is handed to the
+    /// push handler instead of starting a refresh here (see `applyNudge`).
+    private var pushFetchesOutstanding = 0
+    private var refreshOwedToPush = false
+
+    private final class PushFetchState {
+        var finished = false
+    }
+
     /// A PCS silent push landed ("your data moved") — pull session changes now.
-    func fetchFromPush() {
-        queue.async { [weak self] in self?.fetch() }
+    ///
+    /// `completion` (main thread, called exactly once) says whether the Pocket Casts refresh is
+    /// needed as well: true when the fetch saw another device's nudge — the caller then runs the
+    /// ONE refresh, tied to the push's background time, and `applyNudge` starts none — and also
+    /// when the fetch failed or timed out, where nothing is known and the caller falls back to
+    /// refreshing as it always did. False means only session data moved.
+    func fetchFromPush(completion: @escaping (_ refreshNeeded: Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(true) }
+                return
+            }
+            self.pushFetchesOutstanding += 1
+            let state = PushFetchState()
+            // On `queue`.
+            let finish: (Bool) -> Void = { [weak self] fetched in
+                guard !state.finished else { return }
+                state.finished = true
+                guard let self else {
+                    DispatchQueue.main.async { completion(true) }
+                    return
+                }
+                self.pushFetchesOutstanding -= 1
+                let nudged = self.refreshOwedToPush
+                self.refreshOwedToPush = false
+                DispatchQueue.main.async { completion(nudged || !fetched) }
+            }
+            self.fetch { [weak self] ok in
+                guard let self else { return }
+                self.queue.async { finish(ok) }
+            }
+            // A push gives the app about 30 s; never leave its completion handler hanging on a
+            // request that hasn't answered.
+            self.queue.asyncAfter(deadline: .now() + 15) { finish(false) }
+        }
     }
 
     private var lastKnownAccountKey: String { "SJSessionLastKnownAccount-\(baseURL.host ?? "server")" }
@@ -291,15 +395,23 @@ final class SessionServerSync {
         queue.async { [weak self] in self?.fetch() }
     }
 
-    /// Set when a sync was nudge-triggered: that sync only PULLED remote changes,
-    /// so announcing it would ping-pong nudges between devices forever.
-    private var suppressNextNudge = false
+    /// A nudge-triggered refresh only PULLS remote changes, so announcing the sync it ends in would
+    /// ping-pong nudges between devices forever. This used to be a flag that swallowed exactly one
+    /// `syncCompleted`; a refresh that completed twice (or two refreshes from one nudge) posted the
+    /// second one back. Now every `syncCompleted` until this time is swallowed: the window opens
+    /// when the nudge is seen (`nudgeSuppressionWindow`), and the first completion inside it
+    /// shortens it to `nudgeSuppressionTail`, enough for a repeat completion of the same refresh
+    /// without muting this device's own later syncs for long. On `queue`.
+    private var suppressNudgesUntil = Date.distantPast
+    private static let nudgeSuppressionWindow: TimeInterval = 120
+    private static let nudgeSuppressionTail: TimeInterval = 15
 
     @objc private func pcSyncCompleted() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.suppressNextNudge {
-                self.suppressNextNudge = false
+            let now = Date()
+            if now < self.suppressNudgesUntil {
+                self.suppressNudgesUntil = min(self.suppressNudgesUntil, now.addingTimeInterval(Self.nudgeSuppressionTail))
                 return
             }
             self.postNudge()
@@ -321,7 +433,7 @@ final class SessionServerSync {
             for uuid in oldByUuid.keys where newByUuid[uuid] == nil {
                 self.pendingSessions[uuid] = ["uuid": uuid, "updatedAt": now, "deleted": true]
             }
-            self.scheduleFlush()
+            self.scheduleFlushIfPending()
         }
     }
 
@@ -338,7 +450,7 @@ final class SessionServerSync {
             for uuid in oldByUuid.keys where newByUuid[uuid] == nil {
                 self.pendingPresets[uuid] = ["uuid": uuid, "updatedAt": now, "deleted": true]
             }
-            self.scheduleFlush()
+            self.scheduleFlushIfPending()
         }
     }
 
@@ -353,7 +465,7 @@ final class SessionServerSync {
             if old.seenAt != new.seenAt || old.unseenAt != new.unseenAt {
                 self.ledgerDirty = true
             }
-            self.scheduleFlush()
+            self.scheduleFlushIfPending()
         }
     }
 
@@ -375,6 +487,13 @@ final class SessionServerSync {
         for (uuid, date) in inbox.offeredThrough { pendingOffered[uuid] = Self.ms(date) }
         ledgerDirty = !inbox.seenAt.isEmpty || !inbox.unseenAt.isEmpty
         UserDefaults.standard.set(Self.bootstrapVersion, forKey: bootstrapKey)
+        scheduleFlush()
+    }
+
+    /// A store change that enqueued nothing (a removed watermark, say) used to schedule a flush
+    /// anyway, which with nothing to send turned into a fetch.
+    private func scheduleFlushIfPending() {
+        guard !pendingSessions.isEmpty || !pendingPresets.isEmpty || !pendingOffered.isEmpty || ledgerDirty else { return }
         scheduleFlush()
     }
 
@@ -417,6 +536,7 @@ final class SessionServerSync {
             guard let self else { return }
             switch result {
             case .success:
+                self.fastPollUntil = Date().addingTimeInterval(Self.fastPollStretch)
                 // Converge: fetch from our cursor so anything that landed meanwhile
                 // (other devices) applies too; our own echo is idempotent. That fetch is issued
                 // after the upload landed, so once it has applied the sent records are no longer
@@ -448,7 +568,7 @@ final class SessionServerSync {
 
     // MARK: - Server → local
 
-    /// Fork: fetches are serialized. The 20 s poll, become-active, pushes and the post-upload fetch
+    /// Fork: fetches are serialized. The poll, become-active, pushes and the post-upload fetch
     /// all share one cursor; run concurrently, an older response could apply after a newer one (and
     /// rewind the cursor). A fetch requested while one is in flight runs once, right after it.
     private var fetchInFlight = false
@@ -468,6 +588,7 @@ final class SessionServerSync {
             return
         }
         fetchInFlight = true
+        lastFetchStartedAt = Date()
         let since = UserDefaults.standard.integer(forKey: cursorKey)
         request(path: "/session/v1/changes?since=\(since)", method: "GET", body: nil) { [weak self] result in
             guard let self else { return }
@@ -593,8 +714,13 @@ final class SessionServerSync {
 
     /// `serverWins` (the explicit "Download" replace): remote copies overwrite outright, no merge.
     private func apply(_ dict: [String: Any], serverWins: Bool = false) {
+        // Each kind applies as ONE store mutation — one save and one change notification per kind,
+        // however many records the fetch carried (it used to be one of each per record).
         let sessionRecords = dict["sessions"] as? [[String: Any]] ?? []
-        var mergedBack = false
+        var sessionChanges = [SessionStore.RemoteChange]()
+        // For `.merge` entries, by index into `sessionChanges`: the uuid and the remote copy, to
+        // compare with what ends up stored.
+        var merges = [Int: (uuid: String, remote: Session)]()
         for record in sessionRecords {
             guard let uuid = record["uuid"] as? String else { continue }
             let remoteStamp = (record["updatedAt"] as? NSNumber)?.int64Value ?? 0
@@ -603,27 +729,33 @@ final class SessionServerSync {
             let localStamp = (pendingSessions[uuid]?["updatedAt"] as? Int64) ?? inFlightSessionStamps[uuid]
             if serverWins {
                 if record["deleted"] as? Bool == true {
-                    SessionStore.shared.applyRemoteDelete(sessionUuid: uuid)
+                    sessionChanges.append(.delete(sessionUuid: uuid))
                 } else if let session: Session = Self.decode(record["payload"]) {
-                    SessionStore.shared.applyRemoteUpsert(session)
+                    sessionChanges.append(.upsert(session))
                 }
             } else if record["deleted"] as? Bool == true {
                 // A newer local re-creation (e.g. the same canonical session minted again after an
                 // older delete elsewhere) outlives the tombstone; its upload wins on the server too.
                 if let localStamp, localStamp > remoteStamp { continue }
                 pendingSessions[uuid] = nil
-                SessionStore.shared.applyRemoteDelete(sessionUuid: uuid)
+                sessionChanges.append(.delete(sessionUuid: uuid))
             } else if let session: Session = Self.decode(record["payload"]) {
                 // Fork: field-wise merge (see `Session.merging`), so neither an unsent local edit nor
                 // another device's newer pins/settings are reverted by a stale whole-record copy.
                 let hasPending = localStamp.map { $0 >= remoteStamp } ?? false
-                if let stored = SessionStore.shared.applyRemoteMerge(session, localHasPendingChange: hasPending),
-                   stored != session, pendingSessions[uuid] == nil, let payload = Self.jsonObject(stored) {
-                    // We hold something the server copy lacks — send it back so the server converges.
-                    pendingSessions[uuid] = ["uuid": uuid, "updatedAt": Self.nowMs(), "payload": payload]
-                    mergedBack = true
-                }
+                merges[sessionChanges.count] = (uuid: uuid, remote: session)
+                sessionChanges.append(.merge(session, localHasPendingChange: hasPending))
             }
+        }
+        let storedSessions = SessionStore.shared.applyRemoteBatch(sessionChanges)
+        var mergedBack = false
+        for (index, merge) in merges.sorted(by: { $0.key < $1.key }) {
+            guard index < storedSessions.count, let stored = storedSessions[index],
+                  stored != merge.remote, pendingSessions[merge.uuid] == nil,
+                  let payload = Self.jsonObject(stored) else { continue }
+            // We hold something the server copy lacks — send it back so the server converges.
+            pendingSessions[merge.uuid] = ["uuid": merge.uuid, "updatedAt": Self.nowMs(), "payload": payload]
+            mergedBack = true
         }
         if mergedBack { scheduleFlush() }
         // Two devices that diverged before ever sharing a server each hold their own record
@@ -632,30 +764,28 @@ final class SessionServerSync {
         if !sessionRecords.isEmpty {
             SessionManager.shared.dedupeSessionsByIdentity()
         }
+        var presetChanges = [FilterPresetStore.RemoteChange]()
         for record in dict["presets"] as? [[String: Any]] ?? [] {
             guard let uuid = record["uuid"] as? String else { continue }
-            FilterPresetStore.shared.applyRemote {
-                if record["deleted"] as? Bool == true {
-                    FilterPresetStore.shared.delete(uuid: uuid)
-                } else if let preset: FilterPreset = Self.decode(record["payload"]) {
-                    FilterPresetStore.shared.upsert(preset)
-                }
+            if record["deleted"] as? Bool == true {
+                presetChanges.append(.delete(uuid: uuid))
+            } else if let preset: FilterPreset = Self.decode(record["payload"]) {
+                presetChanges.append(.upsert(preset))
             }
         }
+        FilterPresetStore.shared.applyRemoteBatch(presetChanges)
         if let offered = dict["offered"] as? [String: Any] {
-            InboxStore.shared.applyRemote {
-                for (uuid, value) in offered {
-                    guard let ms = value as? NSNumber else { continue }
-                    InboxStore.shared.applyRemoteOfferedThrough(podcastUuid: uuid, date: Self.date(ms.int64Value))
-                }
+            var dates = [String: Date]()
+            for (uuid, value) in offered {
+                guard let ms = value as? NSNumber else { continue }
+                dates[uuid] = Self.date(ms.int64Value)
             }
+            InboxStore.shared.applyRemoteOfferedThrough(dates)
         }
         if let ledger = dict["seenLedger"] as? [String: Any] {
             let seenAt = (ledger["seenAt"] as? [String: NSNumber] ?? [:]).mapValues { Self.date($0.int64Value) }
             let unseenAt = (ledger["unseenAt"] as? [String: NSNumber] ?? [:]).mapValues { Self.date($0.int64Value) }
-            InboxStore.shared.applyRemote {
-                InboxStore.shared.applyRemoteSeenLedger(InboxSeenLedgerPayload(seenAt: seenAt, unseenAt: unseenAt))
-            }
+            InboxStore.shared.applyRemoteSeenLedger(InboxSeenLedgerPayload(seenAt: seenAt, unseenAt: unseenAt))
         }
         if let playback = dict["playback"] as? [String: Any] {
             applyRemotePlayback(playback)
@@ -679,8 +809,14 @@ final class SessionServerSync {
         UserDefaults.standard.set(seq, forKey: nudgeSeqKey)
         // First observation only baselines; and our own nudges aren't news.
         guard last > 0, deviceId != Settings.sessionServerDeviceId() else { return }
-        suppressNextNudge = true
+        suppressNudgesUntil = Date().addingTimeInterval(Self.nudgeSuppressionWindow)
         FileLog.shared.addMessage("SessionServerSync: nudge \(seq) from another device — refreshing PC data")
+        // A silent push is waiting on this fetch: its handler runs the refresh (once, inside the
+        // push's background time). Starting one here as well was the double refresh.
+        if pushFetchesOutstanding > 0 {
+            refreshOwedToPush = true
+            return
+        }
         // The main SyncTask (episode progress incl. seekToFromSync for the loaded
         // episode) only runs inside the refresh pipeline; forced, because a nudge
         // is an explicit "there IS fresh data" signal, not a speculative poll.

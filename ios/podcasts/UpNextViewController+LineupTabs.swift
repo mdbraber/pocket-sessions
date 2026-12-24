@@ -64,9 +64,12 @@ extension UpNextViewController {
         guard showingSessionBrowse, let session = browsedSession else {
             sessionBrowseEpisodes = []
             sessionBrowseMemberUuids = []
+            sessionBrowseUnseenUuids = []
             return
         }
         sessionBrowseMemberUuids = Set(SessionFeederEngine.storeMemberUuids(for: session))
+        // Once per reload, checked per row — not an Inbox query per cell.
+        sessionBrowseUnseenUuids = InboxManager.shared.unseenUuids()
         let domain: [BaseEpisode] = SessionFeederEngine.domainEpisodes(for: session, preset: FilterPresets.active(.sessionEpisodes, singlePodcast: sessionBrowseIsSinglePodcast))
         // The same display order the session's own page shows its Episodes tab in.
         let order = TriageTabSort.order(pageUuid: sessionBrowsePageUuid(for: session))
@@ -297,7 +300,7 @@ extension UpNextViewController {
         cell.playButtonTintOverride = AppTheme.colorForStyle(.primaryText01, themeOverride: themeOverride)
         cell.populateFrom(episode: episode, tintColor: nil)
         cell.setSessionIndicator(SessionIndicatorState.resolve(episode.uuid, thisSession: sessionBrowseMemberUuids))
-        cell.setUnseenIndicator(visible: InboxManager.shared.unseenUuids().contains(episode.uuid))
+        cell.setUnseenIndicator(visible: sessionBrowseUnseenUuids.contains(episode.uuid))
         cell.setActiveSurface(accent: nil)
         cell.showTick = selectedEpisodesContains(uuid: episode.uuid)
         cell.contentView.alpha = 1

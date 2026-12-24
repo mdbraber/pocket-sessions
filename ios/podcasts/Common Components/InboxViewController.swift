@@ -24,9 +24,24 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
 
     private let table = ThemeableTable()
     private let countsLabel = ThemeableLabel()
-    private var allEpisodes: [BaseEpisode] = []
+    private var allEpisodes: [BaseEpisode] = [] {
+        didSet { cachedVisibleEpisodes = nil }
+    }
+
     private var groups: [Group] = []
-    private var searchTerm = ""
+    private var searchTerm = "" {
+        didSet { cachedVisibleEpisodes = nil }
+    }
+
+    /// `visibleEpisodes`, computed once per change of the list or the search term.
+    private var cachedVisibleEpisodes: [BaseEpisode]?
+
+    // MARK: - Reload coalescing
+
+    /// A reload is already queued for this run loop turn.
+    private var reloadScheduled = false
+    /// Something changed while the list was off screen; reload when it comes back.
+    private var dataIsStale = true
     private var searchController: PCSearchBarController?
     private var searchHeaderContainer: UIView?
     private var ellipsisButton: UIBarButtonItem?
@@ -36,10 +51,18 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
 
     var selectedEpisodes = [BaseEpisode]() {
         didSet {
+            // The select/deselect paths keep `selectedUuids` in step themselves (O(1) per row);
+            // this only catches wholesale changes (clear, filter).
+            if selectedUuids.count != selectedEpisodes.count {
+                selectedUuids = Set(selectedEpisodes.map(\.uuid))
+            }
             multiSelectFooter.setSelectedCount(count: selectedEpisodes.count)
             updateSelectAllBtn()
         }
     }
+
+    /// The uuids of `selectedEpisodes`, for O(1) "is this row selected".
+    private var selectedUuids = Set<String>()
 
     var multiSelectGestureInProgress = false
     var multiSelectActionInProgress = false
@@ -186,12 +209,22 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
         NotificationCenter.default.addObserver(self, selector: #selector(reloadData), name: Constants.Notifications.upNextEpisodeRemoved, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadData), name: Constants.Notifications.episodeDownloadStatusChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadData), name: Constants.Notifications.episodePlayStatusChanged, object: nil)
-        reloadData()
+        // No load here: nothing is on screen yet, and `viewWillAppear` loads before it is.
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        reloadData()
+        // Always, as before: this is also what picks up everything that changed while the tab was
+        // off screen (those notifications only marked the data stale).
+        reloadNow()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // A change that arrived during the appearance transition, before the view had a window.
+        if dataIsStale {
+            reloadNow()
+        }
     }
 
     /// Counts line + episode search, riding above the groups as the table's header.
@@ -260,22 +293,52 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
         }
     }
 
+    /// Asks for a reload. Seven notifications land here, often several in one burst (a sync, a
+    /// bulk action); they collapse into ONE reload on the next run loop turn. While the list is
+    /// off screen that reload does nothing but mark the data stale — hydrating up to 900 episodes
+    /// for a table nobody is looking at was the cost — and `viewWillAppear` reloads.
     @objc private func reloadData() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.reloadData() }
+            return
+        }
+        guard !reloadScheduled else { return }
+        reloadScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // The Inbox tab IS the Inbox playlist. One indexed read, newest first — no
-            // sweep over every unarchived episode of every subscribed podcast.
-            self.allEpisodes = InboxManager.shared.unseenEpisodes()
-            self.rebuildGroups()
-            self.refreshMultiSelectEpisodes()
-            self.updateCountsLabel()
-            self.updateClearFooter()
-            self.updateSearchHeaderVisibility()
-            self.table.reloadData()
+            self.reloadScheduled = false
+            guard self.isViewLoaded, self.view.window != nil else {
+                self.dataIsStale = true
+                return
+            }
+            self.reloadNow()
         }
     }
 
+    private func reloadNow() {
+        dataIsStale = false
+        // The Inbox tab IS the Inbox playlist. One indexed read, newest first — no
+        // sweep over every unarchived episode of every subscribed podcast.
+        allEpisodes = InboxManager.shared.unseenEpisodes()
+        rebuildGroups()
+        refreshMultiSelectEpisodes()
+        updateCountsLabel()
+        updateClearFooter()
+        updateSearchHeaderVisibility()
+        table.reloadData()
+    }
+
+    /// What the list shows: everything, or the matches of the search term. Cached, because it is
+    /// asked for on every selection change (the Select All button) and a search makes it a full
+    /// re-filter with a podcast lookup per episode.
     private var visibleEpisodes: [BaseEpisode] {
+        if let cachedVisibleEpisodes { return cachedVisibleEpisodes }
+        let visible = filteredEpisodes()
+        cachedVisibleEpisodes = visible
+        return visible
+    }
+
+    private func filteredEpisodes() -> [BaseEpisode] {
         guard !searchTerm.isEmpty else { return allEpisodes }
         let term = searchTerm.lowercased()
         return allEpisodes.filter { episode in
@@ -669,6 +732,7 @@ class InboxViewController: PCViewController, UITableViewDataSource, UITableViewD
                 selectedEpisodesRemove(uuid: episode.uuid)
             }
             if !multiSelectGestureInProgress || !selectedEpisodesContains(uuid: episode.uuid) {
+                selectedUuids.insert(episode.uuid)
                 selectedEpisodes.append(episode)
                 if let cell = tableView.cellForRow(at: indexPath) as? EpisodeCell {
                     cell.showTick = true
@@ -790,10 +854,13 @@ extension InboxViewController: MultiSelectActionDelegate {
     }
 
     func selectedEpisodesContains(uuid: String) -> Bool {
-        selectedEpisodes.contains { $0.uuid == uuid }
+        selectedUuids.contains(uuid)
     }
 
     func selectedEpisodesRemove(uuid: String) {
+        // The common call is for a row that isn't selected (every select removes first, so a
+        // re-selected row moves to the end): answer that from the set, without scanning the array.
+        guard selectedUuids.remove(uuid) != nil else { return }
         if let index = selectedEpisodes.firstIndex(where: { $0.uuid == uuid }) {
             selectedEpisodes.remove(at: index)
         }

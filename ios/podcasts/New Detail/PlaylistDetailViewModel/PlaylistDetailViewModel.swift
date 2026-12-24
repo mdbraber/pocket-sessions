@@ -70,11 +70,31 @@ class PlaylistDetailViewModel: ObservableObject {
         usesTriageTabs && FilterPresets.isNarrowing(.session, singlePodcast: presetListIsSinglePodcast)
     }
 
-    /// The lineup as the Session tab shows it: narrowed by its preset, in its saved order.
-    private func lineupFiltered(_ lineup: [ListEpisode]) -> [ListEpisode] {
-        guard lineupPresetNarrowing else { return lineup }
-        let preset = FilterPresets.active(.session, singlePodcast: presetListIsSinglePodcast)
-        return FilterPresets.filter(lineup, by: preset, thisSessionStoreUuid: thisSessionStoreUuid, singlePodcast: presetListIsSinglePodcast) { $0.episode }
+    /// Which of the page's shapes is live right now — what derived fetch content must match.
+    private var currentPage: PlaylistDetailFetchContext.Page {
+        if let session { return .sessionStore(sessionUuid: session.uuid, feeder: session.feeder) }
+        if isLensPage { return .lens(storeUuid: lensSession?.storePlaylistUuid) }
+        return .plain
+    }
+
+    /// The page state a fetch derives its lists from (see `PlaylistDetailFetchOperation.derive`).
+    private func makeFetchContext() -> PlaylistDetailFetchContext {
+        let singlePodcast = presetListIsSinglePodcast
+        let lineupSession = self.lineupSession
+        return PlaylistDetailFetchContext(
+            page: currentPage,
+            session: lineupSession,
+            pageUuid: playlist.uuid,
+            browsePreset: browsePreset,
+            lineupPreset: lineupPresetNarrowing ? FilterPresets.active(.session, singlePodcast: singlePodcast) : nil,
+            thisSessionStoreUuid: thisSessionStoreUuid,
+            singlePodcast: singlePodcast,
+            lineupGroupBy: lineupSession.map { LineupSort.grouping(of: $0) } ?? .none,
+            groupBy: groupBy,
+            groupLimit: groupLimit,
+            reverseGroup: reverseGroup,
+            tintColor: AppTheme.appTintColor
+        )
     }
 
     /// The session this page belongs to, as a store uuid — what a contextual preset resolves against.
@@ -111,13 +131,17 @@ class PlaylistDetailViewModel: ObservableObject {
     /// instead of waiting for the async fetch (which still follows for freshness).
     private var lastFetchedEpisodes: [ListEpisode] = []
 
+    /// The last fetch in full: both tabs' lists, the unseen set and the grouped rows, all built off
+    /// the main thread. `makeSections` assembles from it; a tab switch re-assembles without refetching.
+    private var lastFetch: PlaylistDetailFetchResult?
+
     func selectTriageTab(_ tab: TriageTab) {
         guard selectedTriageTab != tab else { return }
         selectedTriageTab = tab
 
         // Instant: the new tab renders from data already in hand, so the table never
         // sits on the previous tab's rows.
-        let changeSetTuple = buildChangeSet(source: episodes, newData: lastFetchedEpisodes)
+        let changeSetTuple = buildChangeSet(source: episodes, newData: lastFetch?.episodes ?? lastFetchedEpisodes, fetched: lastFetch)
         onChange(changeSetTuple.1, false, changeSetTuple.0)
 
         // Freshness pass (engine sets, counts) in the background.
@@ -331,45 +355,17 @@ class PlaylistDetailViewModel: ObservableObject {
         }
     }
 
-    /// The Session lineup with its Group By headings, if the session is grouped. The lineup is already
-    /// in group order (`LineupSort` keeps the positions arranged), so this only labels the runs.
-    private func lineupGroupedElements(_ lineup: [ListEpisode]) -> [ListItem] {
-        guard let session = lineupSession, case let groupBy = LineupSort.grouping(of: session), groupBy != .none else { return lineup }
-        return EpisodeGrouper.runs(lineup, by: groupBy) { $0.episode }
-            .flatMap { run -> [ListItem] in [PlaylistGroupHeaderPlaceholder(title: run.title)] + run.items }
-    }
-
     /// Whether the Session lineup is grouped — grouped rows can't be dragged (a drag makes it Manual,
     /// so it goes through "Reorder Episodes" instead).
     var lineupIsGrouped: Bool {
         lineupSession.map { LineupSort.grouping(of: $0) != .none } ?? false
     }
 
-    /// Interleaves Group By heading rows (and applies the group limit) in display order.
+    /// Interleaves Group By heading rows (and applies the group limit) in display order. Fetched
+    /// lists arrive already grouped (see `PlaylistDetailFetchResult`); this is for the few lists
+    /// that don't come from a fetch (search results, a row just removed).
     private func groupedElements(_ episodes: [ListEpisode]) -> [ListItem] {
-        guard groupBy != .none || groupLimit > 0 else { return episodes }
-        return EpisodeGrouper.group(episodes, by: groupBy, limit: groupLimit, reversed: reverseGroup) { $0.episode }
-            .flatMap { group -> [ListItem] in
-                guard let title = group.title else { return group.items }
-                let header = PlaylistGroupHeaderPlaceholder(title: title, target: Self.groupNavTarget(groupBy: groupBy, in: group.items))
-                return [header] + group.items
-            }
-    }
-
-    /// Fork: the destination behind a Group By header's chevron — resolved from the group's own
-    /// episodes. Only Podcast and Folder groupings have a single place to go; a "No Folder" group
-    /// (no folder on its podcasts) and every other grouping have none.
-    private static func groupNavTarget(groupBy: EpisodeGroupBy, in items: [ListEpisode]) -> PlaylistGroupHeaderPlaceholder.GroupNavTarget? {
-        guard let podcast = items.first?.episode.parentPodcast() else { return nil }
-        switch groupBy {
-        case .podcast:
-            return .podcast(uuid: podcast.uuid)
-        case .folder:
-            guard let folderUuid = podcast.folderUuid, !folderUuid.isEmpty else { return nil }
-            return .folder(uuid: folderUuid)
-        default:
-            return nil
-        }
+        PlaylistDetailFetchOperation.groupedElements(episodes, groupBy: groupBy, limit: groupLimit, reversed: reverseGroup)
     }
 
     var hasSubscribedPodcasts: Bool {
@@ -536,20 +532,27 @@ class PlaylistDetailViewModel: ObservableObject {
             episodesDataManager: episodesDataManager,
             playlist: playlist,
             preset: fetchPreset,
-            thisSessionStoreUuid: thisSessionStoreUuid
-        ) { [weak self] newData, archivedEpisodeCount in
-            self?.handleFetchCompletion(newData: newData, archivedEpisodeCount: archivedEpisodeCount, animated: animated)
+            thisSessionStoreUuid: thisSessionStoreUuid,
+            context: makeFetchContext()
+        ) { [weak self] result in
+            self?.handleFetchCompletion(result, animated: animated)
         }
         operationQueue.addOperation(refreshOperation)
     }
 
-    private func handleFetchCompletion(newData: [ListEpisode], archivedEpisodeCount: Int, animated: Bool) {
-        archivedEpisodesCount = archivedEpisodeCount
+    private func handleFetchCompletion(_ result: PlaylistDetailFetchResult, animated: Bool) {
+        let newData = result.episodes
+        archivedEpisodesCount = result.archivedEpisodesCount
         let isFirstReload = firstTimeLoading
         firstTimeLoading = false
+        // Compare with the last FETCH, not with what's on screen: the visible `.episodes` section is
+        // absent on the Episodes tab and a subset under a narrowing preset or a group limit, so it
+        // read as "changed" on every reload — a database write and an animated diff each time.
+        let previousFetch = lastFetchedEpisodes
         // Fork: keep the last fetched set so a live session/store change can rebuild the changeset.
         lastFetchedEpisodes = newData
-        let changeSetTuple = buildChangeSet(source: episodes, newData: newData)
+        lastFetch = result
+        let changeSetTuple = buildChangeSet(source: previousFetch, newData: newData, fetched: result)
         let contentHasChanged = changeSetTuple.0
         if contentHasChanged {
             dataManager.updatePlaylistUpdateDate(for: playlist)
@@ -581,6 +584,12 @@ class PlaylistDetailViewModel: ObservableObject {
         newData.remove(at: index)
         let changeSetTuple = buildChangeSet(source: episodes, newData: newData)
         onChange(changeSetTuple.1, true, changeSetTuple.0)
+        // The row is gone from the playlist's own fetch too (a lens page's fetch is its Episodes
+        // list, which a removal from the session doesn't touch) — so the reload that follows
+        // compares like with like.
+        if currentPage != .lens(storeUuid: lensSession?.storePlaylistUuid) {
+            lastFetchedEpisodes.removeAll { $0.episode.uuid == uuid }
+        }
 
         delete(episodes: [uuid])
     }
@@ -666,14 +675,16 @@ class PlaylistDetailViewModel: ObservableObject {
         reloadEpisodeList()
     }
 
+    /// `fetched` is the fetch `newData` came from, when it did: its lists are used as they are.
     private func buildChangeSet(
         source: [ListEpisode],
-        newData: [ListEpisode]
+        newData: [ListEpisode],
+        fetched: PlaylistDetailFetchResult? = nil
     ) -> (Bool, StagedChangeset<DataSourceValue>) {
         let oldSections = dataSource
         let contentChanged = !source.isContentEqual(to: newData)
-        let effectiveEpisodes = contentChanged ? newData : episodes
-        let newSections = makeSections(episodes: effectiveEpisodes)
+        let effectiveEpisodes = (contentChanged || fetched != nil) ? newData : episodes
+        let newSections = makeSections(episodes: effectiveEpisodes, fetched: fetched)
 
         let changeset = StagedChangeset(
             source: oldSections,
@@ -684,7 +695,28 @@ class PlaylistDetailViewModel: ObservableObject {
         return (contentHasChanged, changeset)
     }
 
-    private func makeSections(episodes: [ListEpisode]) -> DataSourceValue {
+    /// The derived content (`PlaylistDetailFetchResult`) the triage branches of `makeSections`
+    /// assemble from, and whether its lineup rows were built from `episodes`.
+    ///
+    /// Normally that is the fetch being applied, or the last one. Nil only before the first fetch
+    /// lands. If the page changed shape since the last fetch (a session appeared or left), nothing
+    /// in hand fits and it is derived here, synchronously — rare, and a reload follows.
+    private func derivedContent(for page: PlaylistDetailFetchContext.Page, episodes: [ListEpisode], fetched: PlaylistDetailFetchResult?) -> (content: PlaylistDetailFetchResult, lineupRowsMatchEpisodes: Bool)? {
+        if let fetched, fetched.page == page { return (fetched, true) }
+        if let lastFetch, lastFetch.page == page { return (lastFetch, false) }
+        if firstTimeLoading { return nil }
+        let derived = PlaylistDetailFetchOperation.derive(episodes: episodes, archivedEpisodesCount: archivedEpisodesCount, context: makeFetchContext())
+        return (derived, true)
+    }
+
+    private static func remainingDuration(of episodes: [ListEpisode]) -> TimeInterval {
+        episodes.reduce(0.0) { $0 + max(0, $1.episode.duration - $1.episode.playedUpTo) }
+    }
+
+    /// Assembles the page's sections. The lists themselves — the browsed domain, the lens lineup,
+    /// the unseen set, sorting, preset narrowing and grouping — come ready-made from the background
+    /// fetch (`fetched`, or the last one); nothing here queries or sorts on the normal paths.
+    private func makeSections(episodes: [ListEpisode], fetched: PlaylistDetailFetchResult? = nil) -> DataSourceValue {
         var sections: DataSourceValue = [
             ArraySection(model: .header, elements: [PlaylistHeaderViewCellPlaceholder()])
         ]
@@ -696,50 +728,54 @@ class PlaylistDetailViewModel: ObservableObject {
             sections.append(ArraySection(model: .archive, elements: []))
         }
 
+        let page = currentPage
+
         // Fork: a session's store splits by tab — Session (the store itself) and Episodes
         // (the feeder's full domain). The fetched episodes ARE the session lineup. Unseen
         // episodes are NOT partitioned out of Episodes: they carry the unread dot instead.
-        if let session, !isSearching {
-            let tint = AppTheme.appTintColor
+        if case .sessionStore = page, !isSearching {
             let lineup = episodes
             allOverlayEpisodes = episodes
             // This page IS a session store; its members are "in this session" (full brightness).
             thisSessionMemberUuids = Set(lineup.map { $0.episode.uuid })
-            unseenUuidsForDisplay = InboxManager.shared.unseenUuids()
 
             triageLineupCount = lineup.count
-            triageLineupDuration = lineup.reduce(0.0) { $0 + max(0, $1.episode.duration - $1.episode.playedUpTo) }
+            triageLineupDuration = Self.remainingDuration(of: lineup)
 
-            var shown: [ListEpisode]
+            let derived = derivedContent(for: page, episodes: episodes, fetched: fetched)
+            if let derived {
+                unseenUuidsForDisplay = derived.content.unseenUuids
+                triageBrowseCount = derived.content.browse.count
+                triageBrowseDuration = Self.remainingDuration(of: derived.content.browse)
+            }
+
+            let elements: [ListItem]
             let model: Section
             switch selectedTriageTab {
             case .lineup:
-                // The Session tab's own preset narrows what it shows; the session still plays in full.
-                shown = lineupFiltered(lineup)
                 model = .episodes
+                // The Session tab's own preset narrows what it shows; the session still plays in
+                // full. Group By only labels the runs — the lineup keeps its one saved order.
+                let rows: [ListItem]
+                if let derived, derived.lineupRowsMatchEpisodes {
+                    rows = derived.content.lineupElements
+                } else if lineup.isEmpty {
+                    rows = []
+                } else {
+                    // Not a fetch's lineup (a row was just removed): narrow and label it here.
+                    rows = PlaylistDetailFetchOperation.lineupElements(lineup, context: makeFetchContext())
+                }
+                elements = rows.isEmpty ? [PlaylistTabEmptyPlaceholder()] : rows
             case .browse:
-                shown = SessionFeederEngine.domainEpisodes(for: session, preset: browsePreset)
-                    .map { ListEpisode(episode: $0, tintColor: tint) }
                 model = .browse
-            }
-            // Fork: only the browsed list carries a display sort — the lineup renders in its one
-            // saved order (re-arranged, never sorted over; see `LineupReorder`).
-            if selectedTriageTab == .browse {
-                shown = TriageTabSort.arrange(shown, pageUuid: playlist.uuid)
-            }
-            if selectedTriageTab == .browse {
-                triageBrowseCount = shown.count
-                triageBrowseDuration = shown.reduce(0.0) { $0 + max(0, $1.episode.duration - $1.episode.playedUpTo) }
-            }
-            // Group By shapes the Inbox and Episodes views; the Session lineup is
-            // hand-ordered and never grouped.
-            let elements: [ListItem]
-            if shown.isEmpty {
-                elements = [PlaylistTabEmptyPlaceholder()]
-            } else if selectedTriageTab == .lineup {
-                elements = lineupGroupedElements(shown)
-            } else {
-                elements = groupedElements(shown)
+                if let derived {
+                    // Group By shapes the Episodes view; it arrives sorted and grouped.
+                    elements = derived.content.browse.isEmpty ? [PlaylistTabEmptyPlaceholder()] : derived.content.browseElements
+                } else {
+                    // Before the first fetch: the feeder's domain is loaded in the background, so
+                    // the tab waits rather than claiming to be empty.
+                    elements = [PlaylistLoadingPlaceholder()]
+                }
             }
             sections.append(ArraySection(model: model, elements: elements))
             return sections
@@ -748,58 +784,50 @@ class PlaylistDetailViewModel: ObservableObject {
         // Fork: smart playlist (lens) pages carry the same two tabs — the lens is the
         // feeder, its session's store (if any) is the Session lineup, and Episodes is the
         // query itself. Unseen episodes carry the dot; they are not partitioned off.
-        if isLensPage, !isSearching {
-            let tint = AppTheme.appTintColor
-            var lineup = [ListEpisode]()
-            if let real = lensSession, let storeUuid = real.storePlaylistUuid,
-               let store = DataManager.shared.findPlaylist(uuid: storeUuid) {
-                // Finished episodes have left the session as far as playback and the session
-                // chooser are concerned ("N episodes · time left" counts what's still to
-                // play), so the tab must not count or list them either — a store that
-                // accumulated members historically would otherwise read in the thousands.
-                lineup = DataManager.shared.positionedEpisodeUuids(for: store)
-                    .compactMap { DataManager.shared.findEpisode(uuid: $0) }
-                    .filter { !$0.played() }
-                    .map { ListEpisode(episode: $0, tintColor: tint) }
+        if case .lens = page, !isSearching {
+            guard let derived = derivedContent(for: page, episodes: episodes, fetched: fetched)?.content else {
+                // Before the first fetch. The lineup (the fed session's store) is loaded in the
+                // background, so the Session tab waits; Episodes has nothing to show yet.
+                allOverlayEpisodes = episodes
+                thisSessionMemberUuids = []
+                triageLineupCount = 0
+                triageLineupDuration = 0
+                triageBrowseCount = episodes.count
+                triageBrowseDuration = Self.remainingDuration(of: episodes)
+                switch selectedTriageTab {
+                case .lineup:
+                    sections.append(ArraySection(model: .episodes, elements: [PlaylistLoadingPlaceholder()]))
+                case .browse:
+                    sections.append(ArraySection(model: .browse, elements: [PlaylistTabEmptyPlaceholder()]))
+                }
+                return sections
             }
-            let browse = episodes
-            allOverlayEpisodes = episodes
+
+            let lineup = derived.lineup
+            allOverlayEpisodes = derived.episodes
             // This lens's own session (if any) is "this session"; everything else in a session shows
             // dimmed. A lens with no/empty session (e.g. All) simply has no "this session" members,
             // so its in-session episodes all render as "other session".
-            thisSessionMemberUuids = (lensSession != nil) ? Set(lineup.map { $0.episode.uuid }) : []
-            unseenUuidsForDisplay = InboxManager.shared.unseenUuids()
+            thisSessionMemberUuids = Set(lineup.map { $0.episode.uuid })
+            unseenUuidsForDisplay = derived.unseenUuids
 
             triageLineupCount = lineup.count
-            triageLineupDuration = lineup.reduce(0.0) { $0 + max(0, $1.episode.duration - $1.episode.playedUpTo) }
-            triageBrowseCount = browse.count
-            triageBrowseDuration = browse.reduce(0.0) { $0 + max(0, $1.episode.duration - $1.episode.playedUpTo) }
+            triageLineupDuration = Self.remainingDuration(of: lineup)
+            triageBrowseCount = derived.browse.count
+            triageBrowseDuration = Self.remainingDuration(of: derived.browse)
 
-            var shown: [ListEpisode]
+            let rows: [ListItem]
             let model: Section
             switch selectedTriageTab {
             case .lineup:
                 // Same rule as the session-store page: the Session tab's preset narrows the display.
-                shown = lineupFiltered(lineup)
+                rows = derived.lineupElements
                 model = .episodes
             case .browse:
-                shown = browse
+                rows = derived.browse.isEmpty ? [] : derived.browseElements
                 model = .browse
             }
-            // Fork: only the browsed list carries a display sort — the lineup renders in its one
-            // saved order (re-arranged, never sorted over; see `LineupReorder`).
-            if selectedTriageTab == .browse {
-                shown = TriageTabSort.arrange(shown, pageUuid: playlist.uuid)
-            }
-            let elements: [ListItem]
-            if shown.isEmpty {
-                elements = [PlaylistTabEmptyPlaceholder()]
-            } else if selectedTriageTab == .lineup {
-                elements = lineupGroupedElements(shown)
-            } else {
-                elements = groupedElements(shown)
-            }
-            sections.append(ArraySection(model: model, elements: elements))
+            sections.append(ArraySection(model: model, elements: rows.isEmpty ? [PlaylistTabEmptyPlaceholder()] : rows))
             return sections
         }
 
@@ -815,6 +843,9 @@ class PlaylistDetailViewModel: ObservableObject {
             } else {
                 episodeElements = [PlaylistTabEmptyPlaceholder()]
             }
+        } else if let fetched, fetched.page == .plain, page == .plain {
+            // Grouped by the fetch, off the main thread.
+            episodeElements = fetched.browseElements
         } else {
             episodeElements = groupedElements(episodes)
         }

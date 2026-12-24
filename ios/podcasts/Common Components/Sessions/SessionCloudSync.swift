@@ -284,28 +284,43 @@ final class SessionCloudSync {
             }
         }
 
-        if parts.first == "offered", parts.count == 2 {
-            InboxStore.shared.applyRemote {
-                InboxStore.shared.applyRemoteOfferedThrough(podcastUuid: parts[1], date: record["date"] as? Date)
-            }
-        }
+        // "offered" records are applied together, by the caller (`applyOfferedThrough`).
 
         if parts.first == "seenledger",
            let payload = record["payload"] as? Data,
            let ledger = try? JSONDecoder().decode(InboxSeenLedgerPayload.self, from: payload) {
             // Union-merge, never replace — see InboxStore.applyRemoteSeenLedger.
-            InboxStore.shared.applyRemote {
-                InboxStore.shared.applyRemoteSeenLedger(ledger)
-            }
+            InboxStore.shared.applyRemoteSeenLedger(ledger)
         }
 
         if parts.first == "preset", parts.count == 2,
            let payload = record["payload"] as? Data,
            let preset = try? JSONDecoder().decode(FilterPreset.self, from: payload) {
-            FilterPresetStore.shared.applyRemote {
-                FilterPresetStore.shared.upsert(preset)
+            FilterPresetStore.shared.applyRemoteBatch([.upsert(preset)])
+        }
+    }
+
+    /// Every fetched `offeredThrough` record of one batch in ONE store mutation (there is one record
+    /// per podcast, so a first fetch used to be hundreds of saves and notifications).
+    private func applyOfferedThrough(modifications: [CKRecord], deletions: [CKRecord.ID]) {
+        var dates = [String: Date]()
+        var removed = [String]()
+        for record in modifications {
+            let parts = record.recordID.recordName.split(separator: "|", maxSplits: 2).map(String.init)
+            guard parts.first == "offered", parts.count == 2 else { continue }
+            // A record without a date reads as a removal, as it did when applied one at a time.
+            if let date = record["date"] as? Date {
+                dates[parts[1]] = date
+            } else {
+                removed.append(parts[1])
             }
         }
+        for recordID in deletions {
+            let parts = recordID.recordName.split(separator: "|", maxSplits: 2).map(String.init)
+            guard parts.first == "offered", parts.count == 2 else { continue }
+            removed.append(parts[1])
+        }
+        InboxStore.shared.applyRemoteOfferedThrough(dates, removing: removed)
     }
 
     private func applyDeletion(recordID: CKRecord.ID) {
@@ -314,33 +329,62 @@ final class SessionCloudSync {
             SessionStore.shared.applyRemoteDelete(sessionUuid: parts[1])
         }
 
-        if parts.first == "offered", parts.count == 2 {
-            InboxStore.shared.applyRemote {
-                InboxStore.shared.applyRemoteOfferedThrough(podcastUuid: parts[1], date: nil)
-            }
-        }
+        // "offered" deletions are applied together, by the caller (`applyOfferedThrough`).
 
         // "seenledger" deliberately has no deletion handling: nothing in the app ever deletes
         // the record, and a stray deletion (dashboard cleanup, say) must not erase local
         // tombstones — the next local mutation simply re-saves the record.
 
         if parts.first == "preset", parts.count == 2 {
-            FilterPresetStore.shared.applyRemote {
-                FilterPresetStore.shared.delete(uuid: parts[1])
-            }
+            FilterPresetStore.shared.applyRemoteBatch([.delete(uuid: parts[1])])
         }
     }
 
     // MARK: - State persistence
 
+    /// The engine state lives in its own file. It used to be a UserDefaults value, re-encoded and
+    /// rewritten on every state update — each of which grew the defaults plist and fired
+    /// `UserDefaults.didChangeNotification` (and so `ForkSettingsSync`'s push).
+    private static var stateFileURL: URL {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return directory.appendingPathComponent("SJSessionCloudSyncState.json")
+    }
+
     private static func loadStateSerialization() -> CKSyncEngine.State.Serialization? {
+        if let data = try? Data(contentsOf: stateFileURL),
+           let state = try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data) {
+            // The file is authoritative once it exists; drop a leftover defaults copy (a crash
+            // between the migration's write and its cleanup).
+            if UserDefaults.standard.object(forKey: stateKey) != nil {
+                UserDefaults.standard.removeObject(forKey: stateKey)
+            }
+            return state
+        }
+        // One-time migration: carry the state over from UserDefaults so the engine keeps its change
+        // tokens and pending changes. The defaults copy is removed only once the file is written.
         guard let data = UserDefaults.standard.data(forKey: stateKey) else { return nil }
+        if writeStateData(data) {
+            UserDefaults.standard.removeObject(forKey: stateKey)
+        }
         return try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
+    }
+
+    @discardableResult
+    private static func writeStateData(_ data: Data) -> Bool {
+        let url = stateFileURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            FileLog.shared.addMessage("SessionCloudSync: failed to write the sync state file: \(error.localizedDescription)")
+            return false
+        }
     }
 
     private func persist(state: CKSyncEngine.State.Serialization) {
         guard let data = try? JSONEncoder().encode(state) else { return }
-        UserDefaults.standard.set(data, forKey: Self.stateKey)
+        Self.writeStateData(data)
     }
 }
 
@@ -358,6 +402,7 @@ extension SessionCloudSync: CKSyncEngineDelegate {
             for deletion in changes.deletions {
                 applyDeletion(recordID: deletion.recordID)
             }
+            applyOfferedThrough(modifications: changes.modifications.map(\.record), deletions: changes.deletions.map(\.recordID))
             // Fork: same as the server path — fold duplicate records (two devices' records for one
             // identity, or another device's store adopted here as a manual session) into one.
             let touchedSessions = changes.modifications.contains { $0.record.recordID.recordName.hasPrefix("session|") }

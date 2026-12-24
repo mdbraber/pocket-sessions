@@ -297,7 +297,21 @@ class PlaybackQueue: NSObject {
         NotificationCenter.postOnMainThread(notification: Constants.Notifications.upNextQueueChanged)
     }
 
+    /// Fork: bumped on every queue refresh (each add, remove, move and sync apply ends in one), so a
+    /// screen can keep the loaded queue and know when it is out of date without re-reading it.
+    var generation: Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return generationValue
+    }
+
+    private let generationLock = NSLock()
+    private var generationValue = 0
+
     func refreshList(checkForAutoDownload: Bool) {
+        generationLock.lock()
+        generationValue += 1
+        generationLock.unlock()
         cacheTopEpisode()
         updateUpNextInfo()
 

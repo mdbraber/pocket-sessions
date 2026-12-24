@@ -31,7 +31,7 @@ extension PlaylistsViewController: UITableViewDelegate, UITableViewDataSource {
         if let folderItem = listPlaylistItems[safe: indexPath.row] as? ListPlaylistFolder {
             let cell = (tableView.dequeueReusableCell(withIdentifier: PlaylistFolderCell.reuseIdentifier) as? PlaylistFolderCell)
                 ?? PlaylistFolderCell(style: .default, reuseIdentifier: PlaylistFolderCell.reuseIdentifier)
-            cell.configure(folder: folderItem.folder, count: folderItem.count)
+            cell.configure(folder: folderItem.folder, count: folderItem.count, previewPodcastUuids: folderItem.previewPodcastUuids)
             cell.hideSeparator(indexPath.row == listPlaylistItems.count - 1)
             return cell
         }

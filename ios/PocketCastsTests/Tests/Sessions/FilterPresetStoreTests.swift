@@ -52,6 +52,7 @@ final class FilterPresetStoreTests: XCTestCase {
     func testADeletedBuiltInStaysDeleted() {
         let store = FilterPresetStore(fileURL: fileURL)
         store.delete(uuid: "preset-starred")
+        store.flushPendingWrites() // saves are coalesced and written in the background
 
         let reopened = FilterPresetStore(fileURL: fileURL)
 
@@ -63,6 +64,7 @@ final class FilterPresetStoreTests: XCTestCase {
         var unseen = try! XCTUnwrap(store.preset(uuid: "preset-unseen"))
         unseen.name = "Not Yet Looked At"
         store.upsert(unseen)
+        store.flushPendingWrites()
 
         XCTAssertEqual(FilterPresetStore(fileURL: fileURL).preset(uuid: "preset-unseen")?.name, "Not Yet Looked At")
     }
@@ -82,7 +84,9 @@ final class FilterPresetStoreTests: XCTestCase {
     func testABuiltInAddedLaterStaysDeletedOnceSeeded() throws {
         let older = try FilterPreset.builtIns.prefix(5).map { try json(for: $0) }
         try write(["presets": older, "seeded": true])
-        FilterPresetStore(fileURL: fileURL).delete(uuid: "preset-not-in-session")
+        let store = FilterPresetStore(fileURL: fileURL)
+        store.delete(uuid: "preset-not-in-session")
+        store.flushPendingWrites()
 
         XCTAssertFalse(FilterPresetStore(fileURL: fileURL).presets.contains { $0.uuid == "preset-not-in-session" })
     }
@@ -165,6 +169,7 @@ final class FilterPresetStoreTests: XCTestCase {
     func testANilRuleRoundTripsAsNil() throws {
         let store = FilterPresetStore(fileURL: fileURL)
         store.upsert(FilterPreset(uuid: "p", name: "Anything", archived: nil))
+        store.flushPendingWrites()
 
         let loaded = try XCTUnwrap(FilterPresetStore(fileURL: fileURL).preset(uuid: "p"))
 

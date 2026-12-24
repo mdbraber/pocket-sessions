@@ -1114,6 +1114,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
 
     @objc func reloadTable() {
         reloadScheduled = false // any pending coalesced reload is subsumed by this immediate one
+        invalidateUpNextTailCache()
+        staleWhileHidden = false
         // Fork: reorder uses UIKit drag-and-drop (long-press to lift). (UITableView has no
         // programmatic interactive-move API — that's collection-view only — so a custom-gesture
         // live-swap isn't available here; drag-and-drop lifts the row and shows an insertion point.)
@@ -1135,6 +1137,10 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
     /// can fire for one user action; this collapses them into a single `reloadTable()` per runloop
     /// turn instead of the O(sessions) rebuild running two or three times back-to-back.
     func setNeedsReload() {
+        guard isOnScreen else {
+            staleWhileHidden = true
+            return
+        }
         guard !reloadScheduled else { return }
         reloadScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -1160,14 +1166,8 @@ extension UpNextViewController: UITableViewDelegate, UITableViewDataSource {
         // This is only when the Lottie animation in the the now playing cell is running, so before removing this call, test that case
         // Coalesced: a burst of queue notifications collapses into one reload. In the session list a
         // queue change only touches the Up Next row, so repaint in place instead of flashing every row.
-        DispatchQueue.main.async {
-            self.updateNavBarButtons()
-            if self.displayedWorld == .session {
-                self.sessionPlayStateChanged()
-            } else {
-                self.setNeedsReload()
-            }
-        }
+        invalidateUpNextTailCache()
+        setNeedsSessionRepaint()
     }
 
     @objc func appDidBecomeActive() {

@@ -223,7 +223,8 @@ class SessionManager {
         // no prune, no gather. Its lineup is preserved so opting back in restores it intact.
         // Guarding here covers every reconcile entry point (eager, lazy, sync-driven, folder rules).
         guard !SessionManager.isOptedOut(feeder: session.feeder) else { return }
-        let domain = SessionFeederEngine.domainEpisodes(for: session).map(\.uuid)
+        // Uuids only: the reconcile tests membership, so it never needs the domain's full rows.
+        let domain = SessionFeederEngine.domainEpisodeUuids(for: session)
         let domainSet = Set(domain)
         let current = SessionFeederEngine.storeMemberUuids(for: session)
         let currentSet = Set(current)
@@ -241,16 +242,16 @@ class SessionManager {
         // started one — an "Unplayed" feeder would otherwise yank an episode mid-listen the moment
         // playing it made it partially played.
         let playingUuid = PlaybackManager.shared.currentEpisode?.uuid
-        let toRemove = current.filter { uuid in
-            guard !domainSet.contains(uuid), !pinned.contains(uuid), uuid != playingUuid else { return false }
-            return DataManager.shared.findEpisode(uuid: uuid)?.inProgress() != true
-        }
+        // Both candidate lists are looked up in ONE query, not one `findEpisode` per uuid.
+        let removeCandidates = current.filter { !domainSet.contains($0) && !pinned.contains($0) && $0 != playingUuid }
+        let addCandidates = domain.filter { !currentSet.contains($0) && shelved.contains($0) }
+        let episodes = DataManager.shared.findEpisodes(uuids: removeCandidates + addCandidates)
+        let toRemove = removeCandidates.filter { episodes[$0]?.inProgress() != true }
         // Fork: gathering is automatic, so it only takes episodes still to be played. Shelved
         // candidates include manual playlists that keep played/archived episodes, and adding them
         // would unplay/unarchive them behind the user's back (addToLineup's add-means-play rule).
-        let toAdd = domain.filter { uuid in
-            guard !currentSet.contains(uuid), shelved.contains(uuid),
-                  let episode = DataManager.shared.findEpisode(uuid: uuid) else { return false }
+        let toAdd = addCandidates.filter { uuid in
+            guard let episode = episodes[uuid] else { return false }
             return PlaybackSession.isPlayable(episode)
         }
 
@@ -337,7 +338,7 @@ class SessionManager {
         if !seedEpisodeUuids.isEmpty {
             unarchiveIfNeeded(episodeUuids: seedEpisodeUuids)
             unplayIfNeeded(episodeUuids: seedEpisodeUuids)
-            let episodes = seedEpisodeUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+            let episodes = DataManager.shared.findEpisodes(inOrder: seedEpisodeUuids)
             _ = DataManager.shared.add(episodes: episodes, to: store)
         }
 
@@ -675,7 +676,7 @@ class SessionManager {
         lens.syncStatus = SyncStatus.notSynced.rawValue
         DataManager.shared.save(playlist: lens)
 
-        let episodes = seedEpisodeUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let episodes = DataManager.shared.findEpisodes(inOrder: seedEpisodeUuids)
         _ = DataManager.shared.add(episodes: episodes, to: lens)
 
         let session = Session(uuid: UUID().uuidString, storePlaylistUuid: lens.uuid, feeder: .smartPlaylist(uuid: feeder.uuid))
@@ -708,9 +709,7 @@ class SessionManager {
     /// Unarchives any archived episodes among the given uuids, posting one archive
     /// notification at the end instead of one per episode.
     private func unarchiveIfNeeded(episodeUuids: [String]) {
-        let archived = episodeUuids
-            .compactMap { DataManager.shared.findEpisode(uuid: $0) }
-            .filter { $0.archived }
+        let archived = DataManager.shared.findEpisodes(uuids: episodeUuids).values.filter { $0.archived }
         guard !archived.isEmpty else { return }
         for episode in archived {
             EpisodeManager.unarchiveEpisode(episode: episode, fireNotification: false)
@@ -722,9 +721,7 @@ class SessionManager {
     /// notification at the end. Adding to a session is intent to play it again — same as Up Next,
     /// which already unplays on add — so a finished episode shouldn't land in the lineup done.
     private func unplayIfNeeded(episodeUuids: [String]) {
-        let played = episodeUuids
-            .compactMap { DataManager.shared.findEpisode(uuid: $0) }
-            .filter { $0.played() }
+        let played = DataManager.shared.findEpisodes(uuids: episodeUuids).values.filter { $0.played() }
         guard !played.isEmpty else { return }
         for episode in played {
             EpisodeManager.markAsUnplayed(episode: episode, fireNotification: false, userInitiated: false)
@@ -766,9 +763,15 @@ class SessionManager {
         // This is a PRIMITIVE call, not a verb — nothing mirrors from an Inbox removal, so
         // the Up Next <-> Session mirroring stays a two-party relationship with the Inbox as
         // a leaf. Calling a verb here is what would make recursion possible.
+        // The added episodes' podcasts, read in one query for both checks below.
+        let podcastUuidByEpisode = DataManager.shared.findEpisodes(uuids: episodeUuids).mapValues(\.podcastUuid)
+        let conditionalPodcasts = SessionFeederEngine.conditionalInboxPodcastUuids()
+        let optedOutPodcasts = SessionFeederEngine.optOutPodcastUuids()
         let leavingInbox = episodeUuids.filter { uuid in
-            DataManager.shared.findEpisode(uuid: uuid)
-                .map { SessionFeederEngine.inboxAddPolicy(forPodcast: $0.podcastUuid) == .whenNotInSessionOrUpNext } ?? false
+            guard let podcastUuid = podcastUuidByEpisode[uuid] else { return false }
+            // `inboxAddPolicy(forPodcast:) == .whenNotInSessionOrUpNext`, without re-reading both
+            // settings arrays per episode.
+            return !optedOutPodcasts.contains(podcastUuid) && conditionalPodcasts.contains(podcastUuid)
         }
         InboxManager.shared.markSeen(episodeUuids: leavingInbox)
 
@@ -783,7 +786,7 @@ class SessionManager {
 
         // Every door into a lineup comes through here, so this one check holds each podcast
         // to its "Episodes per session" limit in every session.
-        let limited = Set(episodeUuids.compactMap { DataManager.shared.findEpisode(uuid: $0)?.podcastUuid })
+        let limited = Set(episodeUuids.compactMap { podcastUuidByEpisode[$0] })
             .filter { Settings.sessionEpisodeLimit(podcastUuid: $0) > 0 }
         if !limited.isEmpty {
             trimToEpisodeLimits(session: session, podcastUuids: limited)
@@ -818,9 +821,10 @@ class SessionManager {
         guard let store = store(for: session), !SessionManager.isOptedOut(feeder: session.feeder) else { return }
         let pinned = Set((SessionStore.shared.session(uuid: session.uuid) ?? session).pinnedEpisodeUuids)
         let playingUuid = PlaybackManager.shared.currentEpisode?.uuid
-        let members = DataManager.shared.positionedEpisodeUuids(for: store)
-            .filter { !pinned.contains($0) }
-            .compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let memberUuids = DataManager.shared.positionedEpisodeUuids(for: store).filter { !pinned.contains($0) }
+        let memberEpisodes = DataManager.shared.findEpisodes(uuids: memberUuids)
+        let members = memberUuids
+            .compactMap { memberEpisodes[$0] }
             .filter { podcastUuids.contains($0.podcastUuid) }
 
         var toRemove: [String] = []
@@ -867,7 +871,7 @@ class SessionManager {
         }
         unarchiveIfNeeded(episodeUuids: episodeUuids)
         unplayIfNeeded(episodeUuids: episodeUuids)
-        let episodes = episodeUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let episodes = DataManager.shared.findEpisodes(inOrder: episodeUuids)
         _ = DataManager.shared.add(episodes: episodes, to: store)
         DataManager.shared.setCustomOrder(episodeUuids: episodeUuids, for: store)
         markStoreChanged(store)
@@ -1003,7 +1007,7 @@ class SessionManager {
     @discardableResult
     func backfillSessions() -> Int {
         let inSessionUuids = SessionMembership.shared.inAnySession
-        let episodes = inSessionUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let episodes = DataManager.shared.findEpisodes(inOrder: Array(inSessionUuids))
         FileLog.shared.addMessage("Backfill: \(SessionStore.shared.sessions.count) sessions, \(episodes.count)/\(inSessionUuids.count) in-session episodes resolved")
         guard !episodes.isEmpty else { return 0 }
 
@@ -1056,7 +1060,7 @@ class SessionManager {
     @discardableResult
     func backfillSession(forSmartPlaylist playlist: EpisodeFilter) -> Int {
         let inSessionUuids = SessionMembership.shared.inAnySession
-        let episodes = inSessionUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let episodes = DataManager.shared.findEpisodes(inOrder: Array(inSessionUuids))
         guard !episodes.isEmpty else { return 0 }
 
         guard let session = findOrCreateSession(forSmartPlaylist: playlist), let store = store(for: session) else {
@@ -1167,7 +1171,7 @@ class SessionManager {
     /// the episodes their feeder actually covers.
     func addToSessions(episodeUuids: [String], preferred: Session?, presenting: UIViewController?, onAdded: (([Session]) -> Void)? = nil) {
         guard !episodeUuids.isEmpty else { return }
-        let episodes = episodeUuids.compactMap { DataManager.shared.findEpisode(uuid: $0) }
+        let episodes = DataManager.shared.findEpisodes(inOrder: episodeUuids)
 
         // Existing sessions whose feeder covers any of the episodes, current page first.
         var covering = SessionStore.shared.sessions.filter { session in
@@ -1633,10 +1637,13 @@ class SessionManager {
         // whole — e.g. a full season); playback skips finished ones instead.
         for session in SessionStore.shared.sessions where session.feeder != SessionFeeder.none {
             guard let store = store(for: session) else { continue }
-            let members = DataManager.shared.positionedEpisodeUuids(for: store)
+            var members = DataManager.shared.positionedEpisodeUuids(for: store)
+            if let decidedFilter { members = members.filter(decidedFilter) }
+            guard !members.isEmpty else { continue }
+            // One query for the whole lineup, not one `findEpisode` per member.
+            let episodes = DataManager.shared.findEpisodes(uuids: members)
             let decided = members.filter { uuid in
-                if let decidedFilter, !decidedFilter(uuid) { return false }
-                guard let episode = DataManager.shared.findEpisode(uuid: uuid) else { return false }
+                guard let episode = episodes[uuid] else { return false }
                 return episode.played() || episode.archived
             }
             guard !decided.isEmpty else { continue }

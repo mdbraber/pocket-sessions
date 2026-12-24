@@ -12,6 +12,19 @@ class CarPlaySceneDelegate: CustomObserver, CPTemplateApplicationSceneDelegate, 
     var debouncer: Debounce = .init(delay: 0.2)
     weak var visibleTemplate: CPTemplate?
 
+    /// Fork: the Queue tab's session rows as last built (see `sessionRows` in +Sessions). Building
+    /// them loads every session's lineup, and both the Queue tab and the Now Playing buttons ask
+    /// for them on each playback change. Main thread only.
+    var sessionRowsCache: (rows: [CarPlaySessionRow], builtAt: Date)?
+
+    /// Notifications that reload the visible list but cannot change which sessions there are,
+    /// their order, or how many episodes each has left — the cached rows survive them.
+    private static let notificationsKeepingSessionRows: Set<Notification.Name> = [
+        Constants.Notifications.playbackPositionSaved,
+        Constants.Notifications.episodeDownloaded,
+        Constants.Notifications.episodeDownloadStatusChanged,
+        NSNotification.Name.artworkDownloaded
+    ]
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
         FileLog.shared.addMessage("CarPlay: didConnect")
@@ -64,6 +77,9 @@ class CarPlaySceneDelegate: CustomObserver, CPTemplateApplicationSceneDelegate, 
             // Filters
             Constants.Notifications.playlistChanged,
 
+            // Fork: sessions created, deleted, re-ordered or synced in
+            SessionStore.changed,
+
             // Episode changes
             Constants.Notifications.playbackPositionSaved,
             Constants.Notifications.episodeDownloaded,
@@ -89,7 +105,7 @@ class CarPlaySceneDelegate: CustomObserver, CPTemplateApplicationSceneDelegate, 
         ]
 
         for notification in notifications {
-            addCustomObserver(notification, selector: #selector(handleDataUpdated))
+            addCustomObserver(notification, selector: #selector(handleDataUpdated(_:)))
         }
 
         let playbackNotifications = [
@@ -111,20 +127,32 @@ class CarPlaySceneDelegate: CustomObserver, CPTemplateApplicationSceneDelegate, 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
 
+            // Playback state decides which session is active and what is left to play.
+            self.sessionRowsCache = nil
+
             let nowPlayingTemplate = CPNowPlayingTemplate.shared
             self.updateNowPlayingButtons(template: nowPlayingTemplate)
 
             // Also update the episode list if needed, this makes sure its updated when the episode ends
-            self.handleDataUpdated()
+            self.scheduleVisibleTemplateReload()
         }
     }
 
-    @objc private func handleDataUpdated() {
+    @objc private func handleDataUpdated(_ notification: Notification) {
+        let keepsSessionRows = Self.notificationsKeepingSessionRows.contains(notification.name)
         DispatchQueue.main.async {
-            // Prevent updating too often when multiple notifications fire at once
-            self.debouncer.call {
-                self.reloadVisibleTemplate()
+            if !keepsSessionRows {
+                self.sessionRowsCache = nil
             }
+            self.scheduleVisibleTemplateReload()
+        }
+    }
+
+    /// Main thread only.
+    private func scheduleVisibleTemplateReload() {
+        // Prevent updating too often when multiple notifications fire at once
+        debouncer.call {
+            self.reloadVisibleTemplate()
         }
     }
 

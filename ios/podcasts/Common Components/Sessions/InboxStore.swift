@@ -64,6 +64,13 @@ final class InboxStore {
 
     static let changed = NSNotification.Name(rawValue: "SJInboxStoreChanged")
 
+    /// Posted (on the main thread, after `changed`) when a REMOTE seen-ledger merge added or moved
+    /// a seen mark. It is the one store change that can leave an episode in the Inbox playlist that
+    /// the ledger now calls seen, so it is what `InboxManager` sweeps on. Local marks come from
+    /// `InboxManager.markSeen`, which has already removed the members; watermark changes and prunes
+    /// never affect membership.
+    static let remoteSeenMarksMerged = NSNotification.Name(rawValue: "SJInboxStoreRemoteSeenMarksMerged")
+
     struct Document: Codable, Equatable {
         /// podcastUuid -> "everything published on or before this has been offered".
         var offeredThrough: [String: Date] = [:]
@@ -110,6 +117,7 @@ final class InboxStore {
     private var document = Document()
     private let queue = DispatchQueue(label: "au.com.pocketcasts.inboxstore")
     private let fileURL: URL
+    private let writer: CoalescedFileWriter
 
     static var defaultFileURL: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -119,7 +127,15 @@ final class InboxStore {
     /// `fileURL` is injectable so the decode-safety tests can point a store at a temp file.
     init(fileURL: URL = InboxStore.defaultFileURL) {
         self.fileURL = fileURL
+        writer = CoalescedFileWriter(fileURL: fileURL, label: "au.com.pocketcasts.inboxstore.io")
         load()
+    }
+
+    /// Writes any mutation still waiting for its coalesced save, synchronously. The store does this
+    /// itself when the app resigns active, enters the background or terminates; tests call it before
+    /// reading the file back.
+    func flushPendingWrites() {
+        writer.flush()
     }
 
     // MARK: - offeredThrough
@@ -247,28 +263,35 @@ final class InboxStore {
 
     // MARK: - Cloud
 
-    /// Cloud sync taps every mutation here: old and new snapshots, on the store queue.
+    /// Cloud sync taps every LOCAL mutation here: old and new snapshots, on the store queue. The
+    /// `applyRemote…` methods below never call it, so a remote change is not echoed back into the
+    /// sync engine. (That used to be a shared `applyingRemote` flag set around the call, off the
+    /// store queue; a local mutation on another thread at that moment silently skipped its upload.)
     var cloudDiffHandler: ((_ old: InboxStoreSnapshot, _ new: InboxStoreSnapshot) -> Void)?
-    private var applyingRemote = false
 
     var snapshot: InboxStoreSnapshot {
         queue.sync { InboxStoreSnapshot(document: document) }
     }
 
-    /// Applies a remote change without echoing it back into the sync engine. Remote values
-    /// go through the same monotonic rule — a stale record must never lower the line.
-    func applyRemote(_ block: @escaping () -> Void) {
-        applyingRemote = true
-        block()
-        applyingRemote = false
+    /// Applies one remote watermark. Remote values go through the same monotonic rule as local
+    /// ones — a stale record must never lower the line. A nil date removes the entry.
+    func applyRemoteOfferedThrough(podcastUuid: String, date: Date?) {
+        applyRemoteOfferedThrough(date.map { [podcastUuid: $0] } ?? [:], removing: date == nil ? [podcastUuid] : [])
     }
 
-    func applyRemoteOfferedThrough(podcastUuid: String, date: Date?) {
-        guard let date else {
-            mutate { $0.offeredThrough.removeValue(forKey: podcastUuid) }
-            return
+    /// Applies every remote watermark of one fetch in ONE mutation: one save, one notification,
+    /// however many podcasts. Same monotonic rule per podcast; `removing` drops entries outright.
+    func applyRemoteOfferedThrough(_ dates: [String: Date], removing removed: [String] = []) {
+        guard !dates.isEmpty || !removed.isEmpty else { return }
+        mutate(remote: true) { document in
+            for (podcastUuid, date) in dates {
+                if let existing = document.offeredThrough[podcastUuid], existing >= date { continue }
+                document.offeredThrough[podcastUuid] = date
+            }
+            for podcastUuid in removed {
+                document.offeredThrough.removeValue(forKey: podcastUuid)
+            }
         }
-        advanceOfferedThrough([podcastUuid: date])
     }
 
     /// Merges a fetched seen-ledger: per-key UNION taking the newer date, never a wholesale
@@ -278,15 +301,23 @@ final class InboxStore {
     func applyRemoteSeenLedger(_ payload: InboxSeenLedgerPayload) {
         let remoteSeen = Self.withinSeenRetention(payload.seenAt)
         let remoteUnseen = Self.withinSeenRetention(payload.unseenAt)
-        mutate { document in
-            document.seenAt = Self.unionNewest(document.seenAt, remoteSeen)
+        var seenMarksChanged = false
+        mutate(remote: true) { document in
+            let merged = Self.unionNewest(document.seenAt, remoteSeen)
+            seenMarksChanged = merged != document.seenAt
+            document.seenAt = merged
             document.unseenAt = Self.unionNewest(document.unseenAt, remoteUnseen)
+        }
+        if seenMarksChanged {
+            NotificationCenter.postChangedWithoutBlocking(Self.remoteSeenMarksMerged)
         }
     }
 
     // MARK: - Persistence
 
-    private func mutate(_ block: (inout Document) -> Void) {
+    /// `remote: true` is a change that came FROM the sync engine: it is saved and announced like
+    /// any other, but not handed to `cloudDiffHandler`.
+    private func mutate(remote: Bool = false, _ block: (inout Document) -> Void) {
         // A no-op mutation saves nothing and notifies no one. This matters for the seen-ledger:
         // the sweep and remote merges routinely re-assert existing state, and echoing those as
         // "changes" would ping-pong saves between the store, the sweep, and CloudKit.
@@ -295,7 +326,7 @@ final class InboxStore {
             block(&document)
             guard document != old else { return false }
             save()
-            if !applyingRemote, let handler = cloudDiffHandler {
+            if !remote, let handler = cloudDiffHandler {
                 handler(InboxStoreSnapshot(document: old), InboxStoreSnapshot(document: document))
             }
             return true
@@ -306,14 +337,23 @@ final class InboxStore {
 
     private func load() {
         queue.sync {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let loaded = try? JSONDecoder().decode(Document.self, from: data) else { return }
-            document = loaded
+            guard let data = try? Data(contentsOf: fileURL) else { return } // no file yet — fresh store
+            do {
+                document = try JSONDecoder().decode(Document.self, from: data)
+            } catch {
+                // The file exists but won't decode. Set it aside (as `SessionStore` does) before the
+                // next mutation saves a near-empty document over it.
+                let quarantine = fileURL.deletingPathExtension().appendingPathExtension("corrupt.json")
+                try? FileManager.default.removeItem(at: quarantine)
+                try? FileManager.default.moveItem(at: fileURL, to: quarantine)
+            }
         }
     }
 
+    /// Called on the store queue. Only hands the new document (a value copy) to the writer; the
+    /// encode and the atomic write happen on the writer's queue, once per burst of mutations.
     private func save() {
-        guard let data = try? JSONEncoder().encode(document) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let snapshot = document
+        writer.schedule { try? JSONEncoder().encode(snapshot) }
     }
 }
