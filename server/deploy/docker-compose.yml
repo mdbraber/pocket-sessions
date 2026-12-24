@@ -82,10 +82,15 @@ services:
       - /dev/net/tun:/dev/net/tun
     cap_add:
       - NET_ADMIN
-    # Home names resolve at OPNsense (allowed by the policy); Docker's embedded
-    # DNS still answers container names on caddy first.
+    # Home names resolve at OPNsense's Unbound on its Tailscale address
+    # (tag:router:53, granted to tag:svc-owntube-client in the Headscale
+    # policy); Hetzner's resolvers are the fallback, as for the n8n and
+    # slack-links sidecars. 172.30.10.1 has no route over Tailscale. Docker's
+    # embedded DNS still answers container names on caddy first.
     dns:
-      - 172.30.10.1
+      - 100.64.0.6
+      - 185.12.64.1
+      - 185.12.64.2
     networks:
       caddy:
     healthcheck:
